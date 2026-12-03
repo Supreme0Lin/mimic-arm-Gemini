@@ -1,0 +1,79 @@
+/**
+ * @file board_config.h
+ * @brief ESP32-S3 + 微雪舵机控制板 + 飞特 STS3215 六轴机械臂 硬件板级参数总配置文件
+ *
+ * 【当前实际硬件连接清单】
+ * 1. 六轴舵机链路: 底座 -> 夹爪 依次串联 6 颗飞特 STS3215 (12V 版)，舵机 ID 自下而上为 1 ~ 6 (内部 1000000 bps)
+ * 2. 微雪控制板:   A 档 (UART 模式)，12V 独立电源供电，GND 与 ESP32-S3 共地
+ * 3. ESP32-S3 端:
+ *    - GPIO 17  <---> 微雪舵机控制板 UART 口 TX
+ *    - GPIO 18  <---> 微雪舵机控制板 UART 口 RX
+ *    - GND      <---> 微雪舵机控制板 UART 口 GND
+ *    - UART1 通信波特率: 115200 bps
+ *    - UART0 (板载 UART/COM Type-C 口): 115200 bps，连接电脑 VS Code `idf.py monitor` 交互终端
+ *
+ * 【排查贴士】
+ * 如果烧录后上电扫描不到舵机，无需改代码重烧，直接在 `idf.py monitor` 终端里输入 `diagnose`，
+ * 系统会自动轮询不同波特率 (115200 / 1000000 等) 并利用 ESP32-S3 GPIO 矩阵自动测试交换 GPIO17/18 线序！
+ */
+
+#ifndef BOARD_CONFIG_H
+#define BOARD_CONFIG_H
+
+#include "driver/uart.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. 舵机控制串口 (UART1) 硬件引脚与通信速率定义
+ * ============================================================================ */
+
+/** 使用 ESP32-S3 的硬件 UART1 连接微雪控制板（避免与调试下载口 UART0 冲突） */
+#define BOARD_SERVO_UART_PORT           UART_NUM_1
+
+/** ESP32-S3 发送引脚 GPIO 17 (接微雪板 UART 口 TX) */
+#define BOARD_SERVO_TX_GPIO             17
+
+/** ESP32-S3 接收引脚 GPIO 18 (接微雪板 UART 口 RX) */
+#define BOARD_SERVO_RX_GPIO             18
+
+/** ESP32-S3 与微雪控制板之间的 UART 波特率 (115200 bps) */
+#define BOARD_SERVO_BAUD_RATE           115200U
+
+/** UART 环形缓冲区尺寸（字节） */
+#define BOARD_SERVO_RX_BUF_SIZE         1024U
+#define BOARD_SERVO_TX_BUF_SIZE         512U
+
+/** 半双工方向切换微秒保护间隔 (us) */
+#define BOARD_SERVO_TURNAROUND_US       80U
+
+/* ============================================================================
+ * 2. 协议事务层超时与重试策略定义
+ * ============================================================================ */
+
+/** 单帧应答超时时间 (ms)：在 115200 波特率及带主控转发板场景下，20ms 兼顾响应速度与转发裕量 */
+#define BOARD_PROTO_TIMEOUT_MS          20U
+
+/** 单播通信偶发校验错误时的自动重试次数 */
+#define BOARD_PROTO_MAX_RETRIES         1U
+
+/** 是否等待单播 WRITE 指令的状态回包（若控制板转发完整回包则保持 true；若仅单向转发可在运行时关闭） */
+#define BOARD_PROTO_EXPECT_WRITE_ACK    true
+
+/* ============================================================================
+ * 3. FreeRTOS 后台安全守护任务配置
+ * ============================================================================ */
+
+/** 后台遥测刷新与安全监控任务优先级 */
+#define BOARD_MONITOR_TASK_PRIO         5U
+
+/** 后台监控任务栈空间大小 (Bytes) */
+#define BOARD_MONITOR_TASK_STACK        4096U
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BOARD_CONFIG_H */

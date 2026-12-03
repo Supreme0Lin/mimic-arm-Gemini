@@ -1,0 +1,21 @@
+# ==============================================================================
+# ESP32-S3 六轴机械臂驱动工程默认配置 (适配 ESP-IDF v6.1)
+# 生成配置时会自动加载此文件；如果修改了本文件，请执行 idf.py fullclean 或删除 sdkconfig 后重编
+# ==============================================================================
+
+# 目标芯片: ESP32-S3
+CONFIG_IDF_TARGET="esp32s3"
+
+# CPU 主频设为 240MHz，保证多轴轨迹插补与高频串口解析的实时性
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# 调试控制台使用板载 UART0 (标有 UART / COM 的 Type-C 接口)，波特率 115200
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# FreeRTOS 节拍频率设为 1000Hz (1 tick = 1ms)，方便做毫秒级精确总线超时与运动周期控制
+CONFIG_FREERTOS_HZ=1000
+
+# 开启 esp_console 历史记录与命令补全支持
+CONFIG_CONSOLE_STORE_HISTORY=y
+CONFIG_CONSOLE_MAX_COMMAND_LINE_LENGTH=256

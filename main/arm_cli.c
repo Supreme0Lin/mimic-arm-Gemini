@@ -1,0 +1,639 @@
+/**
+ * @file arm_cli.c
+ * @brief 六轴机械臂交互式串口命令行终端实现
+ *
+ * 【内置命令速查表】
+ * - `help`                                      : 打印所有支持的命令列表与参数说明
+ * - `status`                                    : 立即刷新并以表格形式打印 6 个关节的角度、步数、负载、电压、温度、电流与故障码
+ * - `scan [max_id]`                             : 扫描总线上 1~max_id (默认 10) 的在线舵机并读取型号编码
+ * - `diagnose`                                  : 全自动排查波特率 (115200/1000000/...) 与 GPIO17/18 正反线序
+ * - `baud <rate>`                               : 动态切换 ESP32-S3 UART1 波特率 (如 `baud 115200` 或 `baud 1000000`)
+ * - `swap_pins`                                 : 软件一键互换 ESP32-S3 的 TX/RX 引脚映射 (GPIO17 <-> GPIO18)
+ * - `torque <on|off> [joint_1_to_6]`            : 开启或关闭全臂（或指定单个关节）扭矩，卸力后可手掰示教
+ * - `estop` / `clear_estop`                     : 紧急卸力急停 / 解除急停锁存
+ * - `joint <1..6> <deg> [time_ms]`              : 控制单个关节平滑运动到指定角度
+ * - `move <j1> <j2> <j3> <j4> <j5> <j6> [ms]`   : 六轴等时同步梯形插补联动到目标角度组合
+ * - `home [time_ms]`                            : 平滑回到标定零位姿态 (J1~J5 = 0°)
+ * - `grip <0..100> [torque_permille] [time_ms]` : 控制夹爪开合百分比 (0=闭合夹紧, 100=全开) 与最大夹持力
+ * - `calib <zero|hw_mid|dir|reset> ...`         : 零点标定保存 NVS / 舵机硬件 2048 中位校准 / 方向反转 / 恢复默认
+ * - `reg <r1|r2|w1|w2> <id> <addr> [val]`       : 底层寄存器直接读写工具（支持十进制或 0x 十六进制地址）
+ */
+
+#include "arm_cli.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esp_console.h"
+#include "esp_log.h"
+
+static const char *TAG = "arm_cli";
+
+/* 保存全局机械臂上下文指针供控制台命令回调使用 */
+static arm_6dof_t *s_arm = NULL;
+
+/* ============================================================================
+ * 各条控制台命令的具体处理函数实现
+ * ============================================================================ */
+
+/**
+ * @brief `status` 命令：实时刷新并打印六轴机械臂全景状态表
+ */
+static int cmd_status(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    arm_state_snapshot_t snap;
+    arm_6dof_refresh_telemetry(s_arm, &snap);
+
+    sts_bus_hal_t *hal = s_arm->servo_drv->proto->hal;
+
+    printf("\n==================== SO-101 六轴机械臂实时状态 ====================\n");
+    printf(" 总线配置 : UART%d | TX=GPIO%d, RX=GPIO%d | 波特率=%lu bps\n",
+           hal->uart_port, hal->tx_gpio_num, hal->rx_gpio_num, (unsigned long)hal->baud_rate);
+    printf(" 系统状态 : 扭矩=%s | 急停锁存=%s | 在线舵机=%u/%u | 平均母线电压=%.2f V | 最高温度=%u C\n",
+           snap.torque_enabled ? "ON (锁力)" : "OFF(卸力可手掰)",
+           snap.estop_latched  ? "YES(已触发!)" : "NO",
+           snap.online_servo_count,
+           ARM_JOINT_COUNT,
+           snap.avg_bus_voltage_mv / 1000.0f,
+           snap.peak_temperature_c);
+    printf("-------------------------------------------------------------------\n");
+    printf(" %-13s | ID | 在线 | 当前角(°) | 目标角(°) | 原始步 | 零点步 | 负载(%%) | 电压(V) | 温度 | 电流(mA) | 运动 | 故障\n",
+           "关节名称");
+    printf("-------------------------------------------------------------------\n");
+
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        const arm_joint_config_t *cfg = &s_arm->joints_cfg[i];
+        const arm_joint_state_t  *jst = &snap.joints[i];
+        const sts3215_telemetry_t *t  = &jst->telemetry;
+
+        if (!t->online) {
+            printf(" %-13s | %2u |  NO  |     --    |  %8.2f |   --   |  %4d  |    --   |   --    |  --  |    --    |  --  | OFFLINE\n",
+                   cfg->name, cfg->servo_id, jst->target_angle_deg, (int)cfg->zero_offset_steps);
+            continue;
+        }
+
+        char fault_str[32];
+        sts3215_fault_to_string(t->fault_flags, fault_str, sizeof(fault_str));
+
+        printf(" %-13s | %2u | YES  |  %8.2f |  %8.2f |  %4ld  |  %4d  | %+6.1f%% |  %5.2f  | %2u C |  %6ld  |  %s  | %s\n",
+               cfg->name,
+               cfg->servo_id,
+               jst->current_angle_deg,
+               jst->target_angle_deg,
+               (long)t->position_steps,
+               (int)cfg->zero_offset_steps,
+               t->load_permille / 10.0f,
+               t->voltage_mv / 1000.0f,
+               t->temperature_c,
+               (long)t->current_ma,
+               t->is_moving ? "GO" : " -",
+               fault_str);
+    }
+    printf("===================================================================\n\n");
+    return 0;
+}
+
+/**
+ * @brief `scan [max_id]` 命令：扫描指定范围内的舵机 ID 并读取硬件型号
+ */
+static int cmd_scan(int argc, char **argv)
+{
+    int max_id = 10;
+    if (argc >= 2) {
+        max_id = atoi(argv[1]);
+        if (max_id < 1 || max_id > 253) {
+            printf("错误: max_id 范围必须在 1 ~ 253 之间\n");
+            return 1;
+        }
+    }
+
+    sts_bus_hal_t *hal = s_arm->servo_drv->proto->hal;
+    printf("正在扫描 UART%d (TX=GPIO%d, RX=GPIO%d, %lu bps) ID 范围 [1 .. %d] ...\n",
+           hal->uart_port, hal->tx_gpio_num, hal->rx_gpio_num, (unsigned long)hal->baud_rate, max_id);
+
+    uint8_t found_ids[32];
+    size_t found_cnt = 0;
+    sts3215_scan_range(s_arm->servo_drv, 1U, (uint8_t)max_id, found_ids, sizeof(found_ids), &found_cnt);
+
+    if (found_cnt == 0) {
+        printf("未发现任何在线舵机! 建议:\n");
+        printf("  1. 检查微雪控制板 12V 供电是否已开启、跳线帽是否在 A 档、GND 是否共地；\n");
+        printf("  2. 输入 `diagnose` 命令让系统自动探测波特率 (115200/1000000) 与 TX/RX 正反线序。\n");
+        return 0;
+    }
+
+    printf("共发现 %u 颗在线舵机:\n", (unsigned)found_cnt);
+    for (size_t i = 0; i < found_cnt && i < sizeof(found_ids); ++i) {
+        uint16_t model = 0;
+        uint8_t fault = 0;
+        esp_err_t err = sts3215_ping_and_read_model(s_arm->servo_drv, found_ids[i], &model, &fault);
+        if (err == ESP_OK) {
+            printf("  - ID = %u | 硬件型号 = %u %s | 状态码 = 0x%02X\n",
+                   found_ids[i],
+                   model,
+                   (model == STS3215_MODEL_NUMBER) ? "(STS3215)" : "",
+                   fault);
+        } else {
+            printf("  - ID = %u | Ping 成功 (读取型号超时)\n", found_ids[i]);
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief `diagnose` 命令：全自动轮询常用波特率与正反引脚映射排查通信故障
+ */
+static int cmd_diagnose(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    printf("开始执行全链路自动硬件诊断 (测试多种波特率 + 自动翻转 GPIO17/18 测试)...\n");
+    sts3215_diag_report_t report;
+    esp_err_t err = sts3215_auto_diagnose_bus(s_arm->servo_drv, 6U, true, &report);
+
+    if (err == ESP_OK && report.found_any) {
+        printf("\n[诊断成功] 已自动锁定可用通信参数:\n");
+        printf("  - 生效波特率 : %lu bps\n", (unsigned long)report.detected_baud);
+        printf("  - 生效引脚   : TX=GPIO%d, RX=GPIO%d (%s)\n",
+               report.detected_tx_gpio,
+               report.detected_rx_gpio,
+               report.pins_were_swapped ? "检测到线序相反，已在软件内自动交换!" : "线序无需交换");
+        printf("  - 在线舵机数 : %u 颗 (ID:", report.online_count);
+        for (uint8_t i = 0; i < report.online_count; ++i) {
+            printf(" %u", report.online_ids[i]);
+        }
+        printf(")\n\n");
+        /* 重置 SyncRead 自适应探测位并刷新遥测 */
+        s_arm->servo_drv->sync_read_unsupported = false;
+        arm_6dof_refresh_telemetry(s_arm, NULL);
+        return 0;
+    }
+
+    printf("\n[诊断未响应] 所有波特率与正反引脚组合均未收到舵机应答，请逐项检查物理连接:\n");
+    printf("  1. 微雪驱动板 12V 直流电源是否插紧上电（仅插 ESP32 的 USB 无法驱动 12V 舵机）；\n");
+    printf("  2. 微雪板上的跳线帽是否插在 A 档（UART 模式）；\n");
+    printf("  3. ESP32-S3 的 GND 是否与微雪板 UART 口的 GND 可靠连接；\n");
+    printf("  4. 底座 1 号舵机的 3Pin 数据线是否插紧到微雪板舵机总线接口。\n\n");
+    return 1;
+}
+
+/**
+ * @brief `baud <rate>` 命令：运行时动态修改 ESP32-S3 UART1 波特率
+ */
+static int cmd_baud(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("当前 UART1 波特率: %lu bps\n用法: baud <115200|1000000|500000|250000|57600>\n",
+               (unsigned long)s_arm->servo_drv->proto->hal->baud_rate);
+        return 0;
+    }
+
+    uint32_t new_baud = (uint32_t)strtoul(argv[1], NULL, 10);
+    if (new_baud < 9600U || new_baud > 2000000U) {
+        printf("错误: 波特率超出合理范围 (9600 ~ 2000000)\n");
+        return 1;
+    }
+
+    esp_err_t err = sts_hal_set_baudrate(s_arm->servo_drv->proto->hal, new_baud);
+    if (err == ESP_OK) {
+        s_arm->servo_drv->sync_read_unsupported = false;
+        printf("UART1 波特率已切换为 %lu bps\n", (unsigned long)new_baud);
+        return 0;
+    }
+    printf("切换波特率失败: %s\n", esp_err_to_name(err));
+    return 1;
+}
+
+/**
+ * @brief `swap_pins` 命令：利用 GPIO 矩阵互换 TX/RX 引脚
+ */
+static int cmd_swap_pins(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    esp_err_t err = sts_hal_swap_pins(s_arm->servo_drv->proto->hal);
+    if (err == ESP_OK) {
+        sts_bus_hal_t *hal = s_arm->servo_drv->proto->hal;
+        printf("TX/RX 引脚互换完成: 当前 TX=GPIO%d, RX=GPIO%d\n", hal->tx_gpio_num, hal->rx_gpio_num);
+        return 0;
+    }
+    printf("交换引脚失败: %s\n", esp_err_to_name(err));
+    return 1;
+}
+
+/**
+ * @brief `torque <on|off> [1..6]` 命令：开启或关闭全臂/单轴扭矩
+ */
+static int cmd_torque(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法: torque <on|off> [关节号 1..6 (省略则控制全臂)]\n");
+        return 1;
+    }
+
+    bool enable = false;
+    if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "1") == 0) {
+        enable = true;
+    } else if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "0") == 0) {
+        enable = false;
+    } else {
+        printf("参数错误: 第一个参数请填 on 或 off\n");
+        return 1;
+    }
+
+    if (argc >= 3) {
+        int j = atoi(argv[2]);
+        if (j < 1 || j > 6) {
+            printf("关节号必须在 1 ~ 6 之间\n");
+            return 1;
+        }
+        esp_err_t err = arm_6dof_set_joint_torque(s_arm, (arm_joint_index_t)(j - 1), enable);
+        printf("关节 J%d 扭矩已设为 %s (%s)\n", j, enable ? "ON" : "OFF", esp_err_to_name(err));
+        return (err == ESP_OK) ? 0 : 1;
+    }
+
+    esp_err_t err = arm_6dof_set_torque_all(s_arm, enable);
+    printf("全臂 6 轴扭矩已设为 %s (%s)\n", enable ? "ON (锁力保持)" : "OFF (可手动掰动示教)", esp_err_to_name(err));
+    return (err == ESP_OK) ? 0 : 1;
+}
+
+/**
+ * @brief `estop` 命令：立即急停卸力
+ */
+static int cmd_estop(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    arm_6dof_emergency_stop(s_arm);
+    return 0;
+}
+
+/**
+ * @brief `clear_estop` 命令：解除急停锁存标志
+ */
+static int cmd_clear_estop(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    arm_6dof_clear_estop(s_arm);
+    return 0;
+}
+
+/**
+ * @brief `joint <1..6> <deg> [time_ms]` 命令：单轴角度运动测试
+ */
+static int cmd_joint(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("用法: joint <关节号 1..6> <目标角度 deg> [耗时 ms，默认 1000]\n");
+        printf("示例: joint 1 30 1200   (底座 J1 在 1.2 秒内平滑转到 +30°)\n");
+        return 1;
+    }
+
+    int j = atoi(argv[1]);
+    if (j < 1 || j > 6) {
+        printf("错误: 关节号必须在 1 ~ 6 之间\n");
+        return 1;
+    }
+    float deg = strtof(argv[2], NULL);
+    uint32_t duration_ms = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 10) : 1000U;
+
+    esp_err_t err = arm_6dof_move_single_joint(s_arm, (arm_joint_index_t)(j - 1), deg, duration_ms);
+    if (err != ESP_OK) {
+        printf("单轴运动指令失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("已下发 J%d -> %.2f° (耗时 %lu ms)\n", j, s_arm->state.joints[j - 1].target_angle_deg, (unsigned long)duration_ms);
+    return 0;
+}
+
+/**
+ * @brief `move <j1> <j2> <j3> <j4> <j5> <j6> [time_ms]` 命令：六轴时间同步联动
+ */
+static int cmd_move(int argc, char **argv)
+{
+    if (argc < 7) {
+        printf("用法: move <j1> <j2> <j3> <j4> <j5> <j6> [耗时 ms，默认 1500]\n");
+        printf("示例: move 0 -20 45 -25 0 30 1500\n");
+        return 1;
+    }
+
+    float targets[ARM_JOINT_COUNT];
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        targets[i] = strtof(argv[1 + i], NULL);
+    }
+    uint32_t duration_ms = (argc >= 8) ? (uint32_t)strtoul(argv[7], NULL, 10) : 1500U;
+
+    esp_err_t err = arm_6dof_move_joints_sync(s_arm, targets, duration_ms);
+    if (err != ESP_OK) {
+        printf("六轴同步运动失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("已同步下发 6 轴联动指令 (期望耗时 %lu ms)\n", (unsigned long)duration_ms);
+    return 0;
+}
+
+/**
+ * @brief `home [time_ms]` 命令：一键平滑回零位
+ */
+static int cmd_home(int argc, char **argv)
+{
+    uint32_t duration_ms = (argc >= 2) ? (uint32_t)strtoul(argv[1], NULL, 10) : 1800U;
+    esp_err_t err = arm_6dof_move_home(s_arm, duration_ms);
+    if (err != ESP_OK) {
+        printf("回零位失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("机械臂正在平滑返回零位 (耗时 %lu ms)...\n", (unsigned long)duration_ms);
+    return 0;
+}
+
+/**
+ * @brief `grip <0..100> [torque_permille] [time_ms]` 命令：末端夹爪柔性控制
+ */
+static int cmd_grip(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法: grip <开度百分比 0~100> [最大扭矩千分比 100~1000，默认500] [耗时 ms，默认500]\n");
+        printf("说明: 0 = 完全闭合夹紧，100 = 完全张开\n");
+        return 1;
+    }
+
+    float pct       = strtof(argv[1], NULL);
+    uint16_t torque = (argc >= 3) ? (uint16_t)strtoul(argv[2], NULL, 10) : 0U;
+    uint32_t ms     = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 10) : 500U;
+
+    esp_err_t err = arm_6dof_set_gripper(s_arm, pct, torque, ms);
+    if (err != ESP_OK) {
+        printf("夹爪控制失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("夹爪开度已设为 %.1f%%\n", pct);
+    return 0;
+}
+
+/**
+ * @brief `calib` 命令：软件零点标定 (NVS)、硬件 2048 中位校准、方向极性设置与恢复默认
+ */
+static int cmd_calib(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法:\n");
+        printf("  calib zero                 - 将当前手掰摆放的 6 轴姿态设为 0° 零位并永久存入 ESP32 NVS\n");
+        printf("  calib hw_mid <关节号 1..6> - 向指定舵机发送 0x80 指令，将其内部编码器当前位置校准为 2048\n");
+        printf("  calib dir <1..6> <1|-1>    - 设置指定关节旋转正方向极性 (+1 或 -1) 并存入 NVS\n");
+        printf("  calib reset                - 清除 NVS 标定记录并恢复默认参数\n");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "zero") == 0) {
+        esp_err_t err = arm_6dof_calibrate_zero_current_pose(s_arm, true);
+        if (err == ESP_OK) {
+            printf("六轴软件零点标定成功，并已写入 NVS Flash!\n");
+            return 0;
+        }
+        printf("零点标定失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+
+    if (strcmp(argv[1], "hw_mid") == 0 && argc >= 3) {
+        int j = atoi(argv[2]);
+        if (j < 1 || j > 6) {
+            printf("关节号必须在 1 ~ 6 之间\n");
+            return 1;
+        }
+        uint8_t id = s_arm->joints_cfg[j - 1].servo_id;
+        esp_err_t err = sts3215_calibrate_midpoint(s_arm->servo_drv, id);
+        printf("舵机 ID=%u (J%d) 硬件 2048 中位校准结果: %s\n", id, j, esp_err_to_name(err));
+        return (err == ESP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "dir") == 0 && argc >= 4) {
+        int j = atoi(argv[2]);
+        int d = atoi(argv[3]);
+        if (j < 1 || j > 6 || (d != 1 && d != -1)) {
+            printf("参数错误: 关节号为 1..6，方向只能为 1 或 -1\n");
+            return 1;
+        }
+        const arm_joint_config_t *c = &s_arm->joints_cfg[j - 1];
+        esp_err_t err = arm_6dof_configure_joint_limits(s_arm,
+                                                        (arm_joint_index_t)(j - 1),
+                                                        (int8_t)d,
+                                                        c->min_angle_deg,
+                                                        c->max_angle_deg,
+                                                        true);
+        printf("关节 J%d 方向极性已更新为 %+d (%s)\n", j, d, esp_err_to_name(err));
+        return (err == ESP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "reset") == 0) {
+        arm_6dof_reset_calib_defaults(s_arm);
+        return 0;
+    }
+
+    printf("未知的 calib 子命令，直接输入 `calib` 查看用法说明\n");
+    return 1;
+}
+
+/**
+ * @brief `reg <r1|r2|w1|w2> <id> <addr> [val]` 命令：底层舵机内存表寄存器读写调试器
+ */
+static int cmd_reg(int argc, char **argv)
+{
+    if (argc < 4) {
+        printf("用法:\n");
+        printf("  reg r1 <id> <addr>        - 读取 1 字节寄存器 (addr 支持十进制如 56 或十六进制如 0x38)\n");
+        printf("  reg r2 <id> <addr>        - 读取 2 字节小端寄存器\n");
+        printf("  reg w1 <id> <addr> <val>  - 写入 1 字节寄存器\n");
+        printf("  reg w2 <id> <addr> <val>  - 写入 2 字节小端寄存器\n");
+        return 1;
+    }
+
+    const char *op   = argv[1];
+    uint8_t id       = (uint8_t)strtoul(argv[2], NULL, 0);
+    uint8_t mem_addr = (uint8_t)strtoul(argv[3], NULL, 0);
+    sts_protocol_t *proto = s_arm->servo_drv->proto;
+
+    if (strcmp(op, "r1") == 0) {
+        uint8_t val = 0, st = 0;
+        esp_err_t err = sts_proto_read_u8(proto, id, mem_addr, &val, &st);
+        if (err == ESP_OK) {
+            printf("READ1 [ID=%u, Addr=0x%02X(%u)] => %u (0x%02X), Status=0x%02X\n",
+                   id, mem_addr, mem_addr, val, val, st);
+            return 0;
+        }
+        printf("读取失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+
+    if (strcmp(op, "r2") == 0) {
+        uint16_t val = 0;
+        uint8_t st = 0;
+        esp_err_t err = sts_proto_read_u16(proto, id, mem_addr, &val, &st);
+        if (err == ESP_OK) {
+            printf("READ2 [ID=%u, Addr=0x%02X(%u)] => %u (0x%04X), Status=0x%02X\n",
+                   id, mem_addr, mem_addr, val, val, st);
+            return 0;
+        }
+        printf("读取失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+
+    if (argc < 5) {
+        printf("写操作缺少参数 <val>\n");
+        return 1;
+    }
+    uint16_t write_val = (uint16_t)strtoul(argv[4], NULL, 0);
+
+    if (strcmp(op, "w1") == 0) {
+        esp_err_t err = sts_proto_write_u8(proto, id, mem_addr, (uint8_t)write_val, NULL);
+        printf("WRITE1 [ID=%u, Addr=0x%02X] <= %u : %s\n", id, mem_addr, (unsigned)(write_val & 0xFFU), esp_err_to_name(err));
+        return (err == ESP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(op, "w2") == 0) {
+        esp_err_t err = sts_proto_write_u16(proto, id, mem_addr, write_val, NULL);
+        printf("WRITE2 [ID=%u, Addr=0x%02X] <= %u : %s\n", id, mem_addr, (unsigned)write_val, esp_err_to_name(err));
+        return (err == ESP_OK) ? 0 : 1;
+    }
+
+    printf("未知操作类型: %s (仅支持 r1 / r2 / w1 / w2)\n", op);
+    return 1;
+}
+
+/* ============================================================================
+ * 注册全部命令并启动 ESP-IDF Console REPL
+ * ============================================================================ */
+
+esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
+{
+    if (arm == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_arm = arm;
+
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    repl_config.prompt = "so101> ";
+    repl_config.max_cmdline_length = 256;
+
+    /* 注册标准 `help` 命令 */
+    esp_console_register_help_command();
+
+    const esp_console_cmd_t cmds[] = {
+        {
+            .command = "status",
+            .help    = "刷新并显示 6 轴机械臂角度、步数、负载、电压、温度、电流与故障表",
+            .hint    = NULL,
+            .func    = &cmd_status,
+        },
+        {
+            .command = "scan",
+            .help    = "扫描总线上在线的舵机 ID 并核对 STS3215 型号",
+            .hint    = "[max_id]",
+            .func    = &cmd_scan,
+        },
+        {
+            .command = "diagnose",
+            .help    = "全自动探测可用波特率 (115200/1000000等) 与正反 TX/RX 引脚线序",
+            .hint    = NULL,
+            .func    = &cmd_diagnose,
+        },
+        {
+            .command = "baud",
+            .help    = "查看或运行时修改 ESP32-S3 UART1 舵机总线波特率",
+            .hint    = "<baudrate>",
+            .func    = &cmd_baud,
+        },
+        {
+            .command = "swap_pins",
+            .help    = "通过 ESP32-S3 GPIO 矩阵软件交换 TX/RX 引脚 (GPIO17 <-> GPIO18)",
+            .hint    = NULL,
+            .func    = &cmd_swap_pins,
+        },
+        {
+            .command = "torque",
+            .help    = "开启或关闭全臂（或单轴）扭力锁死；设为 off 后可手掰机械臂示教",
+            .hint    = "<on|off> [1..6]",
+            .func    = &cmd_torque,
+        },
+        {
+            .command = "estop",
+            .help    = "紧急停止：立即广播关闭全部 6 颗舵机力矩并锁存保护",
+            .hint    = NULL,
+            .func    = &cmd_estop,
+        },
+        {
+            .command = "clear_estop",
+            .help    = "解除紧急停止锁存状态",
+            .hint    = NULL,
+            .func    = &cmd_clear_estop,
+        },
+        {
+            .command = "joint",
+            .help    = "控制单个关节 (1..6) 平滑运动到指定角度(°)",
+            .hint    = "<1..6> <deg> [time_ms]",
+            .func    = &cmd_joint,
+        },
+        {
+            .command = "move",
+            .help    = "六轴时间同步插补联动到目标角度组合(°)",
+            .hint    = "<j1> <j2> <j3> <j4> <j5> <j6> [time_ms]",
+            .func    = &cmd_move,
+        },
+        {
+            .command = "home",
+            .help    = "平滑返回标定零位姿态 (J1~J5 = 0°)",
+            .hint    = "[time_ms]",
+            .func    = &cmd_home,
+        },
+        {
+            .command = "grip",
+            .help    = "控制末端夹爪开度百分比 (0=闭合, 100=全开) 及柔性夹持扭矩上限",
+            .hint    = "<0..100> [torque_permille] [time_ms]",
+            .func    = &cmd_grip,
+        },
+        {
+            .command = "calib",
+            .help    = "零点标定 (zero)、硬件 2048 校准 (hw_mid)、正反方向配置 (dir) 或重置 (reset)",
+            .hint    = "<zero|hw_mid|dir|reset> ...",
+            .func    = &cmd_calib,
+        },
+        {
+            .command = "reg",
+            .help    = "底层寄存器直接读写调试工具 (支持 1字节/2字节 读写)",
+            .hint    = "<r1|r2|w1|w2> <id> <addr> [val]",
+            .func    = &cmd_reg,
+        },
+    };
+
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); ++i) {
+        esp_err_t err = esp_console_cmd_register(&cmds[i]);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "注册命令 %s 失败: %s", cmds[i].command, esp_err_to_name(err));
+            return err;
+        }
+    }
+
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    esp_console_dev_usb_serial_jtag_config_t hw_config = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    esp_err_t err = esp_console_new_repl_usb_serial_jtag(&hw_config, &repl_config, &repl);
+#else
+    esp_console_dev_uart_config_t hw_config = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+    esp_err_t err = esp_console_new_repl_uart(&hw_config, &repl_config, &repl);
+#endif
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "初始化 Console REPL 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = esp_console_start_repl(repl);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "交互终端已就绪! 输入 `help` 查看指令，输入 `status` 查看六轴状态");
+    }
+    return err;
+}
