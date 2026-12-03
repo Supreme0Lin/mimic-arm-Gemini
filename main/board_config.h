@@ -39,22 +39,22 @@ extern "C" {
 /** ESP32-S3 接收引脚 GPIO 18 (接微雪板 UART 口 RX) */
 #define BOARD_SERVO_RX_GPIO             18
 
-/** ESP32-S3 与微雪控制板之间的 UART 波特率 (115200 bps) */
-#define BOARD_SERVO_BAUD_RATE           115200U
+/** ESP32-S3 与微雪控制板之间的 UART 波特率 (实测直通飞特舵机 1000000 bps) */
+#define BOARD_SERVO_BAUD_RATE           1000000U
 
 /** UART 环形缓冲区尺寸（字节） */
 #define BOARD_SERVO_RX_BUF_SIZE         1024U
 #define BOARD_SERVO_TX_BUF_SIZE         512U
 
-/** 半双工方向切换微秒保护间隔 (us) */
-#define BOARD_SERVO_TURNAROUND_US       80U
+/** 半双工方向切换微秒保护间隔 (us)：1Mbps 下 30us 即可完成约 3 个比特时间的方向切换 */
+#define BOARD_SERVO_TURNAROUND_US       30U
 
 /* ============================================================================
  * 2. 协议事务层超时与重试策略定义
  * ============================================================================ */
 
-/** 单帧应答超时时间 (ms)：在 115200 波特率及带主控转发板场景下，20ms 兼顾响应速度与转发裕量 */
-#define BOARD_PROTO_TIMEOUT_MS          20U
+/** 单帧应答超时时间 (ms)：1Mbps 波特率下回包仅需 <1ms，设 8ms 兼顾极速响应与稳定性 */
+#define BOARD_PROTO_TIMEOUT_MS          8U
 
 /** 单播通信偶发校验错误时的自动重试次数 */
 #define BOARD_PROTO_MAX_RETRIES         1U

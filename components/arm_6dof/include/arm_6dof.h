@@ -107,6 +107,7 @@ typedef struct {
     void                *state_mutex;               /*!< 保护 `state` 与 `joints_cfg` 并发读写的互斥锁 */
     void                *monitor_task_handle;       /*!< 后台监控 FreeRTOS 任务句柄 */
     volatile bool        monitor_running;           /*!< 后台监控任务运行控制标志 */
+    uint16_t             speed_scale_percent;       /*!< 全局运动速度倍率百分比 (10% ~ 200%，默认 100%) */
 } arm_6dof_t;
 
 /* ============================================================================
@@ -292,6 +293,18 @@ esp_err_t arm_6dof_set_gripper(arm_6dof_t *arm,
                                float open_percent,
                                uint16_t torque_permille,
                                uint32_t duration_ms);
+
+/**
+ * @brief 设置全局速度倍率百分比 (`10% ~ 200%`，默认 `100%`)
+ *
+ * 当倍率 > 100% 时（例如 `150%`），所有未强制卡死在舵机物理上限的动作耗时会自动按比例缩短、速度与加速度同步提升；
+ * 当倍率 < 100% 时（例如 `40%`），适合精细慢速调试。
+ *
+ * @param[inout] arm            机械臂控制器句柄
+ * @param[in]    scale_percent  速度百分比 (`10 ~ 200`)
+ * @return ESP_OK 或 ESP_ERR_INVALID_ARG
+ */
+esp_err_t arm_6dof_set_speed_scale(arm_6dof_t *arm, uint16_t scale_percent);
 
 /* ============================================================================
  * 4. 遥测刷新与状态读取 API

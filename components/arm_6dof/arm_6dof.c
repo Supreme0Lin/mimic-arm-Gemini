@@ -26,8 +26,8 @@ static const char *TAG = "arm_6dof";
 #define ARM_NVS_MAGIC                   0x534F3130UL /* "SO10" */
 
 /* 飞特舵机防暴冲最低安全速度 (切记: STS3215 的 Goal_Speed=0 代表不限速最大全速!) */
-#define ARM_MIN_SAFE_SPEED_STEPS_S      35U
-#define ARM_DEFAULT_MOVE_DURATION_MS    1200U
+#define ARM_MIN_SAFE_SPEED_STEPS_S      50U
+#define ARM_DEFAULT_MOVE_DURATION_MS    550U
 
 /**
  * @brief 存入 ESP32-S3 NVS Flash 的紧凑标定数据结构（带魔数与累加校验）
@@ -119,11 +119,11 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
                 .gear_ratio          = 1.0f,
                 .min_angle_deg       = -110.0f,
                 .max_angle_deg       =  110.0f,
-                .max_speed_steps_s   = 2200U,
-                .default_acc         = 40U,
+                .max_speed_steps_s   = 3600U,
+                .default_acc         = 100U,
                 .max_torque_permille = 1000U,
             },
-            /* J2: 肩部俯仰 (ID=2，主承重轴，加速度更柔和以保护齿轮与底座) */
+            /* J2: 肩部俯仰 (ID=2，主承重轴) */
             {
                 .servo_id            = 2U,
                 .name                = "J2_Shoulder",
@@ -132,8 +132,8 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
                 .gear_ratio          = 1.0f,
                 .min_angle_deg       = -100.0f,
                 .max_angle_deg       =  100.0f,
-                .max_speed_steps_s   = 1800U,
-                .default_acc         = 30U,
+                .max_speed_steps_s   = 3400U,
+                .default_acc         = 85U,
                 .max_torque_permille = 1000U,
             },
             /* J3: 肘部屈伸 (ID=3) */
@@ -145,8 +145,8 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
                 .gear_ratio          = 1.0f,
                 .min_angle_deg       = -97.0f,
                 .max_angle_deg       =  97.0f,
-                .max_speed_steps_s   = 2000U,
-                .default_acc         = 35U,
+                .max_speed_steps_s   = 3500U,
+                .default_acc         = 95U,
                 .max_torque_permille = 1000U,
             },
             /* J4: 腕部俯仰 (ID=4) */
@@ -158,8 +158,8 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
                 .gear_ratio          = 1.0f,
                 .min_angle_deg       = -95.0f,
                 .max_angle_deg       =  95.0f,
-                .max_speed_steps_s   = 2400U,
-                .default_acc         = 45U,
+                .max_speed_steps_s   = 3800U,
+                .default_acc         = 115U,
                 .max_torque_permille = 1000U,
             },
             /* J5: 腕部旋转 (ID=5) */
@@ -171,8 +171,8 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
                 .gear_ratio          = 1.0f,
                 .min_angle_deg       = -160.0f,
                 .max_angle_deg       =  160.0f,
-                .max_speed_steps_s   = 2600U,
-                .default_acc         = 50U,
+                .max_speed_steps_s   = 3800U,
+                .default_acc         = 120U,
                 .max_torque_permille = 1000U,
             },
             /* J6: 末端夹爪 (ID=6，0°=全闭，90°=全开，默认 50% 柔性扭矩防堵转烧舵机) */
@@ -184,8 +184,8 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
                 .gear_ratio          = 1.0f,
                 .min_angle_deg       =   0.0f,
                 .max_angle_deg       =  90.0f,
-                .max_speed_steps_s   = 2000U,
-                .default_acc         = 45U,
+                .max_speed_steps_s   = 3600U,
+                .default_acc         = 120U,
                 .max_torque_permille = 500U,
             },
         };
@@ -268,7 +268,8 @@ esp_err_t arm_6dof_init(arm_6dof_t *arm,
         return ESP_ERR_NO_MEM;
     }
 
-    arm->is_initialized = true;
+    arm->is_initialized      = true;
+    arm->speed_scale_percent = 100U;
 
     /* 若启用 NVS，尝试加载历史零点标定数据 */
     if (load_nvs_calib) {
@@ -590,10 +591,10 @@ static void arm_compute_trapezoid_profile(uint32_t delta_steps,
 
     float a_req_steps_s2 = (ramp_sec > 0.01f) ? (v_req / ramp_sec) : ((float)fallback_acc * 100.0f);
     int32_t acc_reg = (int32_t)lroundf(a_req_steps_s2 / 100.0f);
-    if (acc_reg < 8) {
-        acc_reg = 8;
-    } else if (acc_reg > 180) {
-        acc_reg = 180;
+    if (acc_reg < 12) {
+        acc_reg = 12;
+    } else if (acc_reg > (int32_t)STS3215_MAX_ACC_VAL) {
+        acc_reg = (int32_t)STS3215_MAX_ACC_VAL;
     }
 
     *out_speed = (uint16_t)lroundf(v_req);
@@ -616,6 +617,7 @@ esp_err_t arm_6dof_move_single_joint(arm_6dof_t *arm,
         return ESP_ERR_INVALID_STATE;
     }
     const arm_joint_config_t jcfg = arm->joints_cfg[joint_index];
+    const uint16_t scale_pct      = arm->speed_scale_percent;
     int32_t start_steps = arm->state.joints[joint_index].telemetry.online
                               ? arm->state.joints[joint_index].telemetry.position_steps
                               : arm->state.joints[joint_index].target_steps;
@@ -625,16 +627,26 @@ esp_err_t arm_6dof_move_single_joint(arm_6dof_t *arm,
     const int16_t goal_steps = arm_joint_angle_to_steps(&jcfg, angle_deg, &clamped_deg);
     const uint32_t delta = (uint32_t)abs((int)goal_steps - (int)start_steps);
 
-    uint16_t speed_cmd = jcfg.max_speed_steps_s / 2U;
+    uint32_t scaled_max_spd = ((uint32_t)jcfg.max_speed_steps_s * scale_pct) / 100U;
+    if (scaled_max_spd > STS3215_MAX_SPEED_STEPS_S) {
+        scaled_max_spd = STS3215_MAX_SPEED_STEPS_S;
+    } else if (scaled_max_spd < ARM_MIN_SAFE_SPEED_STEPS_S) {
+        scaled_max_spd = ARM_MIN_SAFE_SPEED_STEPS_S;
+    }
+
+    uint16_t speed_cmd = (uint16_t)((scaled_max_spd * 3U) / 4U);
     uint8_t  acc_cmd   = jcfg.default_acc;
 
     if (duration_ms > 0U) {
-        float total_sec = (float)duration_ms / 1000.0f;
-        float ramp_sec  = fminf(0.25f * total_sec, 0.35f);
+        float total_sec = ((float)duration_ms / 1000.0f) * (100.0f / (float)scale_pct);
+        if (total_sec < 0.05f) {
+            total_sec = 0.05f;
+        }
+        float ramp_sec  = fminf(0.20f * total_sec, 0.22f);
         arm_compute_trapezoid_profile(delta,
                                       total_sec,
                                       ramp_sec,
-                                      jcfg.max_speed_steps_s,
+                                      (uint16_t)scaled_max_spd,
                                       jcfg.default_acc,
                                       &speed_cmd,
                                       &acc_cmd);
@@ -661,6 +673,7 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
 
     arm_joint_config_t local_cfg[ARM_JOINT_COUNT];
     int32_t start_steps[ARM_JOINT_COUNT];
+    uint16_t scale_pct = 100U;
 
     arm_mutex_lock(arm);
     if (arm->state.estop_latched) {
@@ -668,6 +681,7 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
         ESP_LOGE(TAG, "急停锁存中，拒绝执行六轴联动! 请先解除急停");
         return ESP_ERR_INVALID_STATE;
     }
+    scale_pct = arm->speed_scale_percent;
     memcpy(local_cfg, arm->joints_cfg, sizeof(local_cfg));
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         start_steps[i] = arm->state.joints[i].telemetry.online
@@ -683,31 +697,39 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
     float   clamped_deg[ARM_JOINT_COUNT];
     int16_t goal_steps[ARM_JOINT_COUNT];
     uint32_t deltas[ARM_JOINT_COUNT];
+    uint16_t eff_max_spd[ARM_JOINT_COUNT];
 
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         goal_steps[i] = arm_joint_angle_to_steps(&local_cfg[i], target_angles_deg[i], &clamped_deg[i]);
         deltas[i]     = (uint32_t)abs((int)goal_steps[i] - (int)start_steps[i]);
+        uint32_t smax = ((uint32_t)local_cfg[i].max_speed_steps_s * scale_pct) / 100U;
+        if (smax > 4000U) {
+            smax = 4000U;
+        } else if (smax < ARM_MIN_SAFE_SPEED_STEPS_S) {
+            smax = ARM_MIN_SAFE_SPEED_STEPS_S;
+        }
+        eff_max_spd[i] = (uint16_t)smax;
     }
 
     /*
-     * 校验期望时间是否会导致某个大跨度关节超出其最高限速 `max_speed_steps_s`：
+     * 校验期望时间是否会导致某个大跨度关节超出其最高限速：
      * 若超出，则自动等比例延长全局运动时间 `total_sec`，使所有 6 个轴依然严格保持同一时刻到达！
      */
-    float total_sec = (float)duration_ms / 1000.0f;
-    if (total_sec < 0.08f) {
-        total_sec = 0.08f;
+    float total_sec = ((float)duration_ms / 1000.0f) * (100.0f / (float)scale_pct);
+    if (total_sec < 0.05f) {
+        total_sec = 0.05f;
     }
-    float ramp_sec = fminf(0.25f * total_sec, 0.35f);
+    float ramp_sec = fminf(0.20f * total_sec, 0.22f);
 
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         if (deltas[i] == 0U) {
             continue;
         }
-        const float min_cruise_denom = (float)deltas[i] / (float)local_cfg[i].max_speed_steps_s;
+        const float min_cruise_denom = (float)deltas[i] / (float)eff_max_spd[i];
         const float min_needed_sec   = min_cruise_denom + ramp_sec;
         if (min_needed_sec > total_sec) {
             total_sec = min_needed_sec;
-            ramp_sec  = fminf(0.25f * total_sec, 0.35f);
+            ramp_sec  = fminf(0.20f * total_sec, 0.22f);
         }
     }
 
@@ -718,7 +740,7 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
         arm_compute_trapezoid_profile(deltas[i],
                                       total_sec,
                                       ramp_sec,
-                                      local_cfg[i].max_speed_steps_s,
+                                      eff_max_spd[i],
                                       local_cfg[i].default_acc,
                                       &sync_goals[i].speed_steps_s,
                                       &sync_goals[i].acc);
@@ -750,7 +772,7 @@ esp_err_t arm_6dof_move_home(arm_6dof_t *arm, uint32_t duration_ms)
     home_angles[ARM_JOINT_GRIPPER] = arm->state.joints[ARM_JOINT_GRIPPER].target_angle_deg;
     arm_mutex_unlock(arm);
 
-    return arm_6dof_move_joints_sync(arm, home_angles, (duration_ms > 0U) ? duration_ms : 1800U);
+    return arm_6dof_move_joints_sync(arm, home_angles, (duration_ms > 0U) ? duration_ms : 650U);
 }
 
 esp_err_t arm_6dof_set_gripper(arm_6dof_t *arm,
@@ -775,7 +797,19 @@ esp_err_t arm_6dof_set_gripper(arm_6dof_t *arm,
     return arm_6dof_move_single_joint(arm,
                                       ARM_JOINT_GRIPPER,
                                       target_deg,
-                                      (duration_ms > 0U) ? duration_ms : 500U);
+                                      (duration_ms > 0U) ? duration_ms : 280U);
+}
+
+esp_err_t arm_6dof_set_speed_scale(arm_6dof_t *arm, uint16_t scale_percent)
+{
+    if (arm == NULL || !arm->is_initialized || scale_percent < 10U || scale_percent > 200U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    arm_mutex_lock(arm);
+    arm->speed_scale_percent = scale_percent;
+    arm_mutex_unlock(arm);
+    ESP_LOGI(TAG, "全局运动速度倍率已更新为 %u%%", scale_percent);
+    return ESP_OK;
 }
 
 /* ============================================================================

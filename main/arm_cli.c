@@ -284,13 +284,35 @@ static int cmd_clear_estop(int argc, char **argv)
 }
 
 /**
+ * @brief `speed [10..200]` 命令：查看或调整全局速度百分比倍率
+ */
+static int cmd_speed(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("当前全局速度倍率: %u%% (范围 10%% ~ 200%%，100%% 为标准高速档)\n",
+               s_arm->speed_scale_percent);
+        printf("用法: speed <10..200>   (例如 `speed 150` 再提速 1.5 倍，`speed 50` 降为半速)\n");
+        return 0;
+    }
+
+    uint16_t pct = (uint16_t)strtoul(argv[1], NULL, 10);
+    esp_err_t err = arm_6dof_set_speed_scale(s_arm, pct);
+    if (err != ESP_OK) {
+        printf("错误: 速度倍率必须在 10 ~ 200 之间\n");
+        return 1;
+    }
+    printf("全局速度倍率已设为 %u%%\n", pct);
+    return 0;
+}
+
+/**
  * @brief `joint <1..6> <deg> [time_ms]` 命令：单轴角度运动测试
  */
 static int cmd_joint(int argc, char **argv)
 {
     if (argc < 3) {
-        printf("用法: joint <关节号 1..6> <目标角度 deg> [耗时 ms，默认 1000]\n");
-        printf("示例: joint 1 30 1200   (底座 J1 在 1.2 秒内平滑转到 +30°)\n");
+        printf("用法: joint <关节号 1..6> <目标角度 deg> [耗时 ms，默认 450]\n");
+        printf("示例: joint 1 30 350   (底座 J1 在 0.35 秒内快速平滑转到 +30°)\n");
         return 1;
     }
 
@@ -300,14 +322,15 @@ static int cmd_joint(int argc, char **argv)
         return 1;
     }
     float deg = strtof(argv[2], NULL);
-    uint32_t duration_ms = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 10) : 1000U;
+    uint32_t duration_ms = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 10) : 450U;
 
     esp_err_t err = arm_6dof_move_single_joint(s_arm, (arm_joint_index_t)(j - 1), deg, duration_ms);
     if (err != ESP_OK) {
         printf("单轴运动指令失败: %s\n", esp_err_to_name(err));
         return 1;
     }
-    printf("已下发 J%d -> %.2f° (耗时 %lu ms)\n", j, s_arm->state.joints[j - 1].target_angle_deg, (unsigned long)duration_ms);
+    printf("已下发 J%d -> %.2f° (基准耗时 %lu ms, 倍率 %u%%)\n",
+           j, s_arm->state.joints[j - 1].target_angle_deg, (unsigned long)duration_ms, s_arm->speed_scale_percent);
     return 0;
 }
 
@@ -317,8 +340,8 @@ static int cmd_joint(int argc, char **argv)
 static int cmd_move(int argc, char **argv)
 {
     if (argc < 7) {
-        printf("用法: move <j1> <j2> <j3> <j4> <j5> <j6> [耗时 ms，默认 1500]\n");
-        printf("示例: move 0 -20 45 -25 0 30 1500\n");
+        printf("用法: move <j1> <j2> <j3> <j4> <j5> <j6> [耗时 ms，默认 550]\n");
+        printf("示例: move 0 -20 45 -25 0 30 450\n");
         return 1;
     }
 
@@ -326,14 +349,15 @@ static int cmd_move(int argc, char **argv)
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         targets[i] = strtof(argv[1 + i], NULL);
     }
-    uint32_t duration_ms = (argc >= 8) ? (uint32_t)strtoul(argv[7], NULL, 10) : 1500U;
+    uint32_t duration_ms = (argc >= 8) ? (uint32_t)strtoul(argv[7], NULL, 10) : 550U;
 
     esp_err_t err = arm_6dof_move_joints_sync(s_arm, targets, duration_ms);
     if (err != ESP_OK) {
         printf("六轴同步运动失败: %s\n", esp_err_to_name(err));
         return 1;
     }
-    printf("已同步下发 6 轴联动指令 (期望耗时 %lu ms)\n", (unsigned long)duration_ms);
+    printf("已同步下发 6 轴联动指令 (基准耗时 %lu ms, 倍率 %u%%)\n",
+           (unsigned long)duration_ms, s_arm->speed_scale_percent);
     return 0;
 }
 
@@ -342,13 +366,14 @@ static int cmd_move(int argc, char **argv)
  */
 static int cmd_home(int argc, char **argv)
 {
-    uint32_t duration_ms = (argc >= 2) ? (uint32_t)strtoul(argv[1], NULL, 10) : 1800U;
+    uint32_t duration_ms = (argc >= 2) ? (uint32_t)strtoul(argv[1], NULL, 10) : 650U;
     esp_err_t err = arm_6dof_move_home(s_arm, duration_ms);
     if (err != ESP_OK) {
         printf("回零位失败: %s\n", esp_err_to_name(err));
         return 1;
     }
-    printf("机械臂正在平滑返回零位 (耗时 %lu ms)...\n", (unsigned long)duration_ms);
+    printf("机械臂正在返回零位 (基准耗时 %lu ms, 倍率 %u%%)...\n",
+           (unsigned long)duration_ms, s_arm->speed_scale_percent);
     return 0;
 }
 
@@ -358,14 +383,14 @@ static int cmd_home(int argc, char **argv)
 static int cmd_grip(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("用法: grip <开度百分比 0~100> [最大扭矩千分比 100~1000，默认500] [耗时 ms，默认500]\n");
+        printf("用法: grip <开度百分比 0~100> [最大扭矩千分比 100~1000，默认500] [耗时 ms，默认280]\n");
         printf("说明: 0 = 完全闭合夹紧，100 = 完全张开\n");
         return 1;
     }
 
     float pct       = strtof(argv[1], NULL);
     uint16_t torque = (argc >= 3) ? (uint16_t)strtoul(argv[2], NULL, 10) : 0U;
-    uint32_t ms     = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 10) : 500U;
+    uint32_t ms     = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 10) : 280U;
 
     esp_err_t err = arm_6dof_set_gripper(s_arm, pct, torque, ms);
     if (err != ESP_OK) {
@@ -572,6 +597,12 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
             .help    = "解除紧急停止锁存状态",
             .hint    = NULL,
             .func    = &cmd_clear_estop,
+        },
+        {
+            .command = "speed",
+            .help    = "查看或设置全局运动速度倍率百分比 (10~200，默认100，设150~200可进一步加速)",
+            .hint    = "[10..200]",
+            .func    = &cmd_speed,
         },
         {
             .command = "joint",
