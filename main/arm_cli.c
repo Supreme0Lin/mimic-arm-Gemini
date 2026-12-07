@@ -20,11 +20,18 @@
  */
 
 #include "arm_cli.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "driver/uart.h"
 #include "esp_console.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
+
+#ifndef CONFIG_ESP_CONSOLE_UART_NUM
+#define CONFIG_ESP_CONSOLE_UART_NUM 0
+#endif
 
 static const char *TAG = "arm_cli";
 
@@ -48,7 +55,7 @@ static int cmd_status(int argc, char **argv)
 
     sts_bus_hal_t *hal = s_arm->servo_drv->proto->hal;
 
-    printf("\n==================== SO-101 六轴机械臂实时状态 ====================\n");
+    printf("\n======================== SO-101 六轴机械臂实时状态 ========================\n");
     printf(" 总线配置 : UART%d | TX=GPIO%d, RX=GPIO%d | 波特率=%lu bps\n",
            hal->uart_port, hal->tx_gpio_num, hal->rx_gpio_num, (unsigned long)hal->baud_rate);
     printf(" 系统状态 : 扭矩=%s | 急停锁存=%s | 在线舵机=%u/%u | 平均母线电压=%.2f V | 最高温度=%u C | 防堵转保护=%s(累计%lu次)\n",
@@ -63,11 +70,11 @@ static int cmd_status(int argc, char **argv)
     printf(" 停靠位角 : [%.1f°, %.1f°, %.1f°, %.1f°, %.1f°, %.1f°] (%s)\n",
            s_arm->park_pose_deg[0], s_arm->park_pose_deg[1], s_arm->park_pose_deg[2],
            s_arm->park_pose_deg[3], s_arm->park_pose_deg[4], s_arm->park_pose_deg[5],
-           snap.has_custom_park_pose ? "NVS标定" : "代码默认");
-    printf("-------------------------------------------------------------------\n");
-    printf(" %-13s | ID | 在线 | 当前角(°) | 目标角(°) | 原始步 | 零点步 | 负载(%%) | 电压(V) | 温度 | 电流(mA) | 运动 | 故障\n",
+           snap.has_custom_park_pose ? "NVS标定" : "代码硬编码");
+    printf("---------------------------------------------------------------------------\n");
+    printf(" %-13s | ID | 在线 | 当前角(°) | 目标角(°) | 安全限位[Min,Max] | 原始步 | 零点步 | 负载(%%) | 电压(V) | 温度 | 电流(mA) | 故障\n",
            "关节名称");
-    printf("-------------------------------------------------------------------\n");
+    printf("---------------------------------------------------------------------------\n");
 
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         const arm_joint_config_t *cfg = &s_arm->joints_cfg[i];
@@ -75,29 +82,31 @@ static int cmd_status(int argc, char **argv)
         const sts3215_telemetry_t *t  = &jst->telemetry;
 
         if (!t->online) {
-            printf(" %-13s | %2u |  NO  |     --    |  %8.2f |   --   |  %4d  |    --   |   --    |  --  |    --    |  --  | OFFLINE\n",
-                   cfg->name, cfg->servo_id, jst->target_angle_deg, (int)cfg->zero_offset_steps);
+            printf(" %-13s | %2u |  NO  |     --    |  %8.2f | [%+6.1f, %+6.1f] |   --   |  %4d  |    --   |   --    |  --  |    --    | OFFLINE\n",
+                   cfg->name, cfg->servo_id, jst->target_angle_deg,
+                   cfg->min_angle_deg, cfg->max_angle_deg, (int)cfg->zero_offset_steps);
             continue;
         }
 
         char fault_str[32];
         sts3215_fault_to_string(t->fault_flags, fault_str, sizeof(fault_str));
 
-        printf(" %-13s | %2u | YES  |  %8.2f |  %8.2f |  %4ld  |  %4d  | %+6.1f%% |  %5.2f  | %2u C |  %6ld  |  %s  | %s\n",
+        printf(" %-13s | %2u | YES  |  %8.2f |  %8.2f | [%+6.1f, %+6.1f] |  %4ld  |  %4d  | %+6.1f%% |  %5.2f  | %2u C |  %6ld  | %s\n",
                cfg->name,
                cfg->servo_id,
                jst->current_angle_deg,
                jst->target_angle_deg,
+               cfg->min_angle_deg,
+               cfg->max_angle_deg,
                (long)t->position_steps,
                (int)cfg->zero_offset_steps,
                t->load_permille / 10.0f,
                t->voltage_mv / 1000.0f,
                t->temperature_c,
                (long)t->current_ma,
-               t->is_moving ? "GO" : " -",
                fault_str);
     }
-    printf("===================================================================\n\n");
+    printf("===========================================================================\n\n");
     return 0;
 }
 
@@ -593,6 +602,162 @@ static int cmd_reg(int argc, char **argv)
     return 1;
 }
 
+/**
+ * @brief `measure [seconds] [margin_deg]` 命令 (方案 2 一次性测量辅助工具 — 纯只读不写 Flash!)
+ *
+ * 【用途】
+ * 自动切换到卸力态后，在 `seconds` 秒内（默认 25 秒，也可随时按回车键提前结束）以 50Hz 高速捕捉你双手掰动
+ * 6 个关节扫过的真实物理最小角与最大角，自动向内扣除 `margin_deg`（默认 4.0°）安全缓冲余量，
+ * 并在终端直接生成 12 行 `#define BOARD_J1_MIN_DEG ...` C 语言代码，供你一键复制固化进 `main/board_config.h`！
+ */
+static int cmd_measure(int argc, char **argv)
+{
+    uint32_t duration_sec = 25U;
+    float    margin_deg   = 4.0f;
+
+    if (argc >= 2) {
+        uint32_t s = (uint32_t)strtoul(argv[1], NULL, 10);
+        if (s < 5U || s > 180U) {
+            printf("错误: 测量时长请填 5 ~ 180 秒 (默认 25 秒)\n");
+            return 1;
+        }
+        duration_sec = s;
+    }
+    if (argc >= 3) {
+        float m = strtof(argv[2], NULL);
+        if (m < 0.0f || m > 20.0f) {
+            printf("错误: 安全缓冲余量请填 0.0 ~ 20.0 度 (默认 4.0 度)\n");
+            return 1;
+        }
+        margin_deg = m;
+    }
+
+    /* 1. 切换至全臂卸力态并采集初始基准角 */
+    arm_6dof_set_torque_all(s_arm, false);
+    arm_state_snapshot_t snap;
+    esp_err_t err = arm_6dof_refresh_telemetry(s_arm, &snap);
+    if (err != ESP_OK && snap.online_servo_count == 0U) {
+        printf("测量启动失败: 未检测到任何在线舵机，请检查 12V 供电!\n");
+        return 1;
+    }
+
+    float raw_min[ARM_JOINT_COUNT];
+    float raw_max[ARM_JOINT_COUNT];
+    bool  near_wrap_warn[ARM_JOINT_COUNT];
+
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        raw_min[i]        = snap.joints[i].current_angle_deg;
+        raw_max[i]        = snap.joints[i].current_angle_deg;
+        near_wrap_warn[i] = false;
+    }
+
+#if !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    /* 清空控制台接收缓冲中刚敲完命令残留的换行符，便于后续按回车提前结束 */
+    uart_flush_input((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM);
+#endif
+
+    printf("\n==================== 六轴物理安全行程测量模式 (纯只读，不写 Flash) ====================\n");
+    printf(" 1. 全臂已自动卸力 (Torque OFF)，现在你可以解放双手去掰动机械臂；\n");
+    printf(" 2. 请在 %lu 秒内，依次将 J1~J6 各关节轻轻掰到两侧物理边界（碰到外壳即止，切勿大力硬掰）；\n",
+           (unsigned long)duration_sec);
+    printf(" 3. 倒计时结束（或随时按一下键盘【回车键】）立即输出可直接粘贴到 `board_config.h` 的 C 宏！\n");
+    printf("---------------------------------------------------------------------------------------\n");
+
+    const uint64_t start_ms    = sts_hal_millis();
+    const uint64_t duration_ms = (uint64_t)duration_sec * 1000ULL;
+    uint32_t last_print_sec    = UINT32_MAX;
+
+    while ((sts_hal_millis() - start_ms) < duration_ms) {
+#if !CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+        size_t console_rx_avail = 0;
+        if (uart_get_buffered_data_len((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM, &console_rx_avail) == ESP_OK &&
+            console_rx_avail > 0U) {
+            uint8_t ch = 0;
+            uart_read_bytes((uart_port_t)CONFIG_ESP_CONSOLE_UART_NUM, &ch, 1U, 0);
+            if (ch == '\r' || ch == '\n' || ch == ' ') {
+                printf("\n[检测到按键，提前完成行程采样!]\n");
+                break;
+            }
+        }
+#endif
+        arm_6dof_refresh_telemetry(s_arm, &snap);
+
+        for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+            if (!snap.joints[i].telemetry.online) {
+                continue;
+            }
+            const float deg   = snap.joints[i].current_angle_deg;
+            const int32_t pos = snap.joints[i].telemetry.position_steps;
+            if (deg < raw_min[i]) raw_min[i] = deg;
+            if (deg > raw_max[i]) raw_max[i] = deg;
+            if (pos <= 40 || pos >= 4055) {
+                near_wrap_warn[i] = true;
+            }
+        }
+
+        uint32_t elapsed_sec = (uint32_t)((sts_hal_millis() - start_ms) / 1000ULL);
+        uint32_t remain_sec  = (duration_sec > elapsed_sec) ? (duration_sec - elapsed_sec) : 0U;
+        if (remain_sec != last_print_sec) {
+            last_print_sec = remain_sec;
+            printf("\r [剩余 %2lu 秒] 实时已扫跨度 -> J1:[%+.0f,%+.0f] J2:[%+.0f,%+.0f] J3:[%+.0f,%+.0f] J4:[%+.0f,%+.0f] J5:[%+.0f,%+.0f] J6:[%+.0f,%+.0f]   ",
+                   (unsigned long)remain_sec,
+                   raw_min[0], raw_max[0], raw_min[1], raw_max[1], raw_min[2], raw_max[2],
+                   raw_min[3], raw_max[3], raw_min[4], raw_max[4], raw_min[5], raw_max[5]);
+            fflush(stdout);
+        }
+
+        sts_hal_delay_ms(20U); /* 50Hz 采样率 */
+    }
+
+    printf("\n\n==================== 实测物理边界与推荐安全范围报告 (内缩余量 %.1f°) ====================\n", margin_deg);
+    printf(" %-13s | 原代码限位(°)    | 实测物理边界(°)  | 扫掠总跨度 | 推荐安全限位(°)  | 状态说明\n", "关节名称");
+    printf("---------------------------------------------------------------------------------------\n");
+
+    float rec_min[ARM_JOINT_COUNT];
+    float rec_max[ARM_JOINT_COUNT];
+
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        const arm_joint_config_t *cfg = &s_arm->joints_cfg[i];
+        const float span = raw_max[i] - raw_min[i];
+        /* J6 夹爪闭合端(0°端)仅留 0.5° 微余量保证能夹紧薄物(已有50%柔性限扭保护)，张开端正常扣 margin_deg */
+        const float min_pad = (i == ARM_JOINT_GRIPPER) ? 0.5f : margin_deg;
+        const float max_pad = margin_deg;
+        const char *note    = "OK (已扣安全余量)";
+
+        if (span < (min_pad + max_pad + 8.0f)) {
+            /* 若该关节本次几乎没去掰动，保留当前代码原配置宏，防止误生成缩成一点的限位 */
+            rec_min[i] = cfg->min_angle_deg;
+            rec_max[i] = cfg->max_angle_deg;
+            note       = "本次未充分掰动 -> 保留原限位";
+        } else {
+            /* 取 0.5° 整齐步进方便阅读 */
+            rec_min[i] = roundf((raw_min[i] + min_pad) * 2.0f) / 2.0f;
+            rec_max[i] = roundf((raw_max[i] - max_pad) * 2.0f) / 2.0f;
+            if (near_wrap_warn[i]) {
+                note = "警告: 贴近0/4095过零点! 建议先做 calib hw_mid";
+            }
+        }
+
+        printf(" %-13s | [%+6.1f, %+6.1f] | [%+6.1f, %+6.1f] |  %6.1f°   | [%+6.1f, %+6.1f] | %s\n",
+               cfg->name,
+               cfg->min_angle_deg, cfg->max_angle_deg,
+               raw_min[i], raw_max[i],
+               span,
+               rec_min[i], rec_max[i],
+               note);
+    }
+
+    printf("\n/* ===== 请将以下 12 行直接复制替换到 main/board_config.h 第 4 节对应位置 ===== */\n");
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        printf("#define BOARD_J%u_MIN_DEG   %7.1ff   /* %s 实测硬边界: %+.1f° */\n",
+               (unsigned)(i + 1), rec_min[i], s_arm->joints_cfg[i].name, raw_min[i]);
+        printf("#define BOARD_J%u_MAX_DEG   %7.1ff   /* %s 实测硬边界: %+.1f° */\n",
+               (unsigned)(i + 1), rec_max[i], s_arm->joints_cfg[i].name, raw_max[i]);
+    }
+    printf("/* ============================================================================ */\n\n");
+    return 0;
+}
+
 /* ============================================================================
  * 注册全部命令并启动 ESP-IDF Console REPL
  * ============================================================================ */
@@ -615,9 +780,15 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
     const esp_console_cmd_t cmds[] = {
         {
             .command = "status",
-            .help    = "刷新并显示 6 轴机械臂角度、步数、负载、电压、温度、电流与故障表",
+            .help    = "刷新并显示 6 轴机械臂角度、安全限位、步数、负载、电压、温度、电流与故障表",
             .hint    = NULL,
             .func    = &cmd_status,
+        },
+        {
+            .command = "measure",
+            .help    = "纯只读 50Hz 行程极值扫描器：手掰一圈自动扣安全余量生成 board_config.h 限位宏代码",
+            .hint    = "[seconds] [margin_deg]",
+            .func    = &cmd_measure,
         },
         {
             .command = "scan",

@@ -314,6 +314,24 @@ static int test_freeze_stall_guard_and_park(void)
                 g_sim_bus.servos[2].mem[STS_REG_TORQUE_ENABLE] == 0U,
                 "平稳到达停靠位后必须自动将全部舵机扭矩置 OFF (零功耗零发热)");
 
+    /* --- C. 测试方案 2: 硬编码安全移动范围钳位保护，且执行 calib reset 不会丢失代码硬编码限位 --- */
+    arm_joint_config_t hardcoded_cfg[ARM_JOINT_COUNT];
+    arm_6dof_get_default_config(hardcoded_cfg, NULL);
+    hardcoded_cfg[ARM_JOINT_BASE_YAW].min_angle_deg = -75.0f;
+    hardcoded_cfg[ARM_JOINT_BASE_YAW].max_angle_deg =  75.0f;
+
+    arm_6dof_t arm_limited;
+    TEST_ASSERT(arm_6dof_init(&arm_limited, &drv, hardcoded_cfg, NULL, true) == ESP_OK, "带硬编码限位初始化失败");
+    /* 下发超出 +75° 的 +120° 指令，必须被硬编码安全边界死死钳位在 +75.0° */
+    TEST_ASSERT(arm_6dof_move_single_joint(&arm_limited, ARM_JOINT_BASE_YAW, 120.0f, 300U) == ESP_OK, "超界指令钳位执行失败");
+    TEST_ASSERT(fabsf(arm_limited.state.joints[ARM_JOINT_BASE_YAW].target_angle_deg - 75.0f) < 0.05f,
+                "目标角必须被硬编码上限精准钳位在 +75.0°，防止撞击外壳");
+    /* 重置 NVS 零点后，代码硬编码限位 [-75°, +75°] 必须保持原样不被冲掉 */
+    TEST_ASSERT(arm_6dof_reset_calib_defaults(&arm_limited) == ESP_OK, "重置标定失败");
+    TEST_ASSERT(fabsf(arm_limited.joints_cfg[ARM_JOINT_BASE_YAW].min_angle_deg - (-75.0f)) < 0.01f &&
+                fabsf(arm_limited.joints_cfg[ARM_JOINT_BASE_YAW].max_angle_deg - 75.0f) < 0.01f,
+                "重置 NVS 零点标定时必须保留代码硬编码的安全角度限位!");
+
     printf("  -> PASS\n");
     return 0;
 }

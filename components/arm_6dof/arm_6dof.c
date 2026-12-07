@@ -1426,13 +1426,15 @@ esp_err_t arm_6dof_load_calib_from_nvs(arm_6dof_t *arm)
         return ESP_ERR_INVALID_CRC;
     }
 
+    /*
+     * 方案 2 核心原则：从 NVS 仅恢复机械装配相关的“零点编码器步数”与“正反方向极性”，
+     * 绝不覆盖 `min_angle_deg` / `max_angle_deg` 安全移动范围！
+     * 这样只要在源码 `main/board_config.h` 中修改了硬编码安全限位宏，重新烧录后 100% 立即生效！
+     */
     arm_mutex_lock(arm);
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
-        arm->joints_cfg[i].zero_offset_steps   = blob.zero_offset_steps[i];
-        arm->joints_cfg[i].direction           = (blob.direction[i] < 0) ? -1 : 1;
-        arm->joints_cfg[i].min_angle_deg       = blob.min_angle_deg[i];
-        arm->joints_cfg[i].max_angle_deg       = blob.max_angle_deg[i];
-        arm->joints_cfg[i].max_torque_permille = blob.max_torque_permille[i];
+        arm->joints_cfg[i].zero_offset_steps = blob.zero_offset_steps[i];
+        arm->joints_cfg[i].direction         = (blob.direction[i] < 0) ? -1 : 1;
     }
     arm_mutex_unlock(arm);
     return ESP_OK;
@@ -1447,21 +1449,23 @@ esp_err_t arm_6dof_reset_calib_defaults(arm_6dof_t *arm)
         return ESP_ERR_INVALID_STATE;
     }
 
-    arm_joint_config_t def_joints[ARM_JOINT_COUNT];
-    arm_6dof_get_default_config(def_joints, NULL);
-
     arm_mutex_lock(arm);
-    memcpy(arm->joints_cfg, def_joints, sizeof(arm->joints_cfg));
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        arm->joints_cfg[i].zero_offset_steps = STS3215_CENTER_POS_STEP;
+        arm->joints_cfg[i].direction         = 1;
+    }
+    arm->state.has_custom_park_pose = false;
     arm_mutex_unlock(arm);
 
 #ifndef STS_HOST_UNIT_TEST
     nvs_handle_t handle = 0;
     if (nvs_open(ARM_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
         nvs_erase_key(handle, ARM_NVS_BLOB_KEY);
+        nvs_erase_key(handle, ARM_NVS_PARK_KEY);
         nvs_commit(handle);
         nvs_close(handle);
     }
 #endif
-    ESP_LOGI(TAG, "已恢复出厂默认关节标定参数并清空 NVS 记录");
+    ESP_LOGI(TAG, "已重置零点与方向并清空 NVS 标定记录 (保留源码硬编码安全限位)");
     return ESP_OK;
 }

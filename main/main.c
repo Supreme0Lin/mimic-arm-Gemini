@@ -82,8 +82,17 @@ void app_main(void)
     /* Step 4: 初始化 STS3215 设备驱动层 */
     ESP_ERROR_CHECK(sts3215_init(&s_sts3215_drv, &s_sts_proto));
 
-    /* Step 5: 初始化六轴机械臂运动控制层（默认安全卸力态，自动加载 NVS 标定） */
-    ESP_ERROR_CHECK(arm_6dof_init(&s_robot_arm, &s_sts3215_drv, NULL, NULL, true));
+    /* Step 5: 加载代码硬编码安全限位表并初始化六轴机械臂控制层（默认安全卸力态，从 NVS 仅恢复零点与方向） */
+    arm_joint_config_t joints_cfg[ARM_JOINT_COUNT];
+    arm_6dof_get_default_config(joints_cfg, NULL);
+    joints_cfg[0].min_angle_deg = BOARD_J1_MIN_DEG; joints_cfg[0].max_angle_deg = BOARD_J1_MAX_DEG;
+    joints_cfg[1].min_angle_deg = BOARD_J2_MIN_DEG; joints_cfg[1].max_angle_deg = BOARD_J2_MAX_DEG;
+    joints_cfg[2].min_angle_deg = BOARD_J3_MIN_DEG; joints_cfg[2].max_angle_deg = BOARD_J3_MAX_DEG;
+    joints_cfg[3].min_angle_deg = BOARD_J4_MIN_DEG; joints_cfg[3].max_angle_deg = BOARD_J4_MAX_DEG;
+    joints_cfg[4].min_angle_deg = BOARD_J5_MIN_DEG; joints_cfg[4].max_angle_deg = BOARD_J5_MAX_DEG;
+    joints_cfg[5].min_angle_deg = BOARD_J6_MIN_DEG; joints_cfg[5].max_angle_deg = BOARD_J6_MAX_DEG;
+
+    ESP_ERROR_CHECK(arm_6dof_init(&s_robot_arm, &s_sts3215_drv, joints_cfg, NULL, true));
     if (!s_robot_arm.state.has_custom_park_pose) {
         const float default_park_pose[ARM_JOINT_COUNT] = {
             BOARD_PARK_J1_DEG, BOARD_PARK_J2_DEG, BOARD_PARK_J3_DEG,
