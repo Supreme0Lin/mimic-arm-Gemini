@@ -72,6 +72,20 @@ extern "C" {
 /** 后台监控任务栈空间大小 (Bytes) */
 #define BOARD_MONITOR_TASK_STACK        4096U
 
+/* ============================================================================
+ * 4. 方案 4: 默认安全折叠停靠位角度宏 (单位: 度)
+ * 说明:
+ * - 当在终端执行 `park` 时，机械臂会先慢速折叠回该安全重心姿态，停稳落座后再自动关闭全部扭矩。
+ * - 如果你在终端用 `calib set_park` 手掰标定过专属停靠位，系统会优先使用你标定的姿势，
+ *   并打印出对应的 C 宏数值，你也可以随时填回下方宏中永久固化在代码里！
+ * ============================================================================ */
+#define BOARD_PARK_J1_DEG               0.0f
+#define BOARD_PARK_J2_DEG              -75.0f
+#define BOARD_PARK_J3_DEG               80.0f
+#define BOARD_PARK_J4_DEG               45.0f
+#define BOARD_PARK_J5_DEG               0.0f
+#define BOARD_PARK_J6_DEG               10.0f
+
 #ifdef __cplusplus
 }
 #endif

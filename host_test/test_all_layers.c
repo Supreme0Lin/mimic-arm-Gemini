@@ -231,14 +231,88 @@ static int test_arm_6dof_motion_and_safety(void)
     TEST_ASSERT(arm_6dof_calibrate_zero_current_pose(&arm, true) == ESP_OK, "当前姿态标定零点失败");
     TEST_ASSERT(fabsf(arm.state.joints[0].current_angle_deg) < 0.01f, "标定后当前姿态角应归零为 0.0°");
 
-    /* 5. 测试紧急停止锁存保护与恢复 */
+    /* 5. 方案 1 验证: 紧急停止 (estop) 必须执行 Freeze Hold 原地锁位悬停 (保持扭矩 ON 防掉臂砸机!) */
     TEST_ASSERT(arm_6dof_emergency_stop(&arm) == ESP_OK, "急停执行失败");
-    TEST_ASSERT(arm.state.estop_latched == true && g_sim_bus.servos[1].mem[STS_REG_TORQUE_ENABLE] == 0U,
-                "急停后全臂舵机扭矩寄存器必须立即清零并锁存急停标志");
+    TEST_ASSERT(arm.state.estop_latched == true &&
+                arm.state.torque_enabled == true &&
+                g_sim_bus.servos[2].mem[STS_REG_TORQUE_ENABLE] == 1U,
+                "方案1急停必须保持承重轴扭矩 ON (原地悬停防砸机) 并置位急停锁存");
     TEST_ASSERT(arm_6dof_move_home(&arm, 1000U) == ESP_ERR_INVALID_STATE, "急停锁存期间必须拒绝任何运动指令");
 
     TEST_ASSERT(arm_6dof_clear_estop(&arm) == ESP_OK, "解除急停失败");
     TEST_ASSERT(arm_6dof_move_home(&arm, 1000U) == ESP_OK, "解除急停后应允许正常回零");
+
+    printf("  -> PASS\n");
+    return 0;
+}
+
+/**
+ * @brief 测试 6: 验证方案 1 (过流/过载不掉臂悬停)、方案 3 (250ms 堵转自动微回退泄力) 与 方案 4 (`park` 归位停稳自动卸力)
+ */
+static int test_freeze_stall_guard_and_park(void)
+{
+    printf("=== [Test 6] 测试防砸机悬停 (方案1)、250ms防堵转回退 (方案3) 与 Park自动落座卸力 (方案4) ===\n");
+
+    sim_bus_reset_6dof_arm(1000000U, 17, 18);
+
+    sts_bus_hal_t hal;
+    const sts_hal_config_t hcfg = { .uart_port = 1, .tx_gpio_num = 17, .rx_gpio_num = 18, .baud_rate = 1000000U };
+    sts_hal_init(&hal, &hcfg);
+
+    sts_protocol_t proto;
+    sts_proto_init(&proto, &hal, 8, 1, true);
+
+    sts3215_drv_t drv;
+    sts3215_init(&drv, &proto);
+
+    arm_6dof_t arm;
+    TEST_ASSERT(arm_6dof_init(&arm, &drv, NULL, NULL, false) == ESP_OK, "机械臂初始化失败");
+
+    /* --- A. 测试方案 3: 模拟 J3 小臂 (ID=3) 运动到 2600 步途中卡死在 2300 步，电流飙升至 1625mA (250 LSB) --- */
+    TEST_ASSERT(arm_6dof_move_single_joint(&arm, ARM_JOINT_ELBOW_FLEX, 50.0f, 500U) == ESP_OK, "J3 运动下发失败");
+    const int16_t commanded_goal = arm.state.joints[ARM_JOINT_ELBOW_FLEX].target_steps;
+    TEST_ASSERT(commanded_goal > 2500, "J3 目标步数应大于 2500");
+
+    /* 注入物理受阻现场: 实际位置被障碍物挡在 2300 步，速度为 0，电流高达 250*6.5 = 1625mA */
+    sts_le16_encode(2300U, &g_sim_bus.servos[3].mem[STS_REG_PRESENT_POSITION_L],
+                           &g_sim_bus.servos[3].mem[STS_REG_PRESENT_POSITION_H]);
+    sts_le16_encode(0U,    &g_sim_bus.servos[3].mem[STS_REG_PRESENT_SPEED_L],
+                           &g_sim_bus.servos[3].mem[STS_REG_PRESENT_SPEED_H]);
+    sts_le16_encode(250U,  &g_sim_bus.servos[3].mem[STS_REG_PRESENT_CURRENT_L],
+                           &g_sim_bus.servos[3].mem[STS_REG_PRESENT_CURRENT_H]);
+
+    /* 第 1 次轮询: 记录堵转起始时刻 stall_since_ms */
+    arm_6dof_refresh_telemetry(&arm, NULL);
+    TEST_ASSERT(arm.state.stall_event_count == 0U, "刚受阻未满 250ms 时不应误触发");
+
+    /* 推进虚拟时间 260ms (> 250ms 阈值)，第 2 次轮询应立即触发微回退泄力 (2300 - 8 = 2292 步)! */
+    sts_hal_delay_ms(260U);
+    arm_6dof_refresh_telemetry(&arm, NULL);
+
+    TEST_ASSERT(arm.state.stall_event_count == 1U, "持续受阻 260ms 后必须触发防堵转回退保护");
+    TEST_ASSERT(arm.state.joints[ARM_JOINT_ELBOW_FLEX].target_steps == 2292,
+                "J3 目标步数必须从 2617 自动撤回至 2292 (微退 8 步泄除挤压应力)");
+    TEST_ASSERT(g_sim_bus.servos[2].mem[STS_REG_TORQUE_ENABLE] == 1U &&
+                g_sim_bus.servos[3].mem[STS_REG_TORQUE_ENABLE] == 1U,
+                "防堵转泄力后大臂与小臂必须继续保持扭矩支撑，绝不能掉臂!");
+
+    /* 恢复正常电流 */
+    sts_le16_encode(20U, &g_sim_bus.servos[3].mem[STS_REG_PRESENT_CURRENT_L],
+                         &g_sim_bus.servos[3].mem[STS_REG_PRESENT_CURRENT_H]);
+
+    /* --- B. 测试方案 4: 执行 `arm_6dof_park_and_relax` 折叠回停靠位，到位后自动关闭全臂扭矩 --- */
+    const float custom_park[6] = { 0.0f, -60.0f, 70.0f, 30.0f, 0.0f, 5.0f };
+    TEST_ASSERT(arm_6dof_set_park_pose(&arm, custom_park, true) == ESP_OK, "设置停靠位失败");
+    TEST_ASSERT(arm_6dof_park_and_relax(&arm, 600U, true) == ESP_OK, "一键折叠停靠执行失败");
+
+    /* 验证机械臂已准确到达折叠停靠角，并且在停稳后自动卸除了全部 6 轴扭矩! */
+    TEST_ASSERT(fabsf(arm.state.joints[1].target_angle_deg - (-60.0f)) < 0.1f &&
+                fabsf(arm.state.joints[2].target_angle_deg - 70.0f) < 0.1f,
+                "机械臂各轴应已到达设定的折叠停靠位");
+    TEST_ASSERT(arm.state.torque_enabled == false &&
+                g_sim_bus.servos[1].mem[STS_REG_TORQUE_ENABLE] == 0U &&
+                g_sim_bus.servos[2].mem[STS_REG_TORQUE_ENABLE] == 0U,
+                "平稳到达停靠位后必须自动将全部舵机扭矩置 OFF (零功耗零发热)");
 
     printf("  -> PASS\n");
     return 0;
@@ -255,7 +329,8 @@ int main(void)
     if (test_sync_read_graceful_fallback() != 0)    return 1;
     if (test_auto_diagnose_baud_and_pin_swap() != 0) return 1;
     if (test_arm_6dof_motion_and_safety() != 0)     return 1;
+    if (test_freeze_stall_guard_and_park() != 0)    return 1;
 
-    printf("\n[ALL PASSED] 全部 5 组核心测试套件 (协议编解码/回显消歧/单播降级/自动诊断/六轴同步运动与急停) 100%% 通过!\n\n");
+    printf("\n[ALL PASSED] 全部 6 组核心测试套件 (编解码/回显消歧/单播降级/自动诊断/六轴联动/防砸机+防堵转+自动停靠) 100%% 通过!\n\n");
     return 0;
 }

@@ -51,13 +51,19 @@ static int cmd_status(int argc, char **argv)
     printf("\n==================== SO-101 六轴机械臂实时状态 ====================\n");
     printf(" 总线配置 : UART%d | TX=GPIO%d, RX=GPIO%d | 波特率=%lu bps\n",
            hal->uart_port, hal->tx_gpio_num, hal->rx_gpio_num, (unsigned long)hal->baud_rate);
-    printf(" 系统状态 : 扭矩=%s | 急停锁存=%s | 在线舵机=%u/%u | 平均母线电压=%.2f V | 最高温度=%u C\n",
+    printf(" 系统状态 : 扭矩=%s | 急停锁存=%s | 在线舵机=%u/%u | 平均母线电压=%.2f V | 最高温度=%u C | 防堵转保护=%s(累计%lu次)\n",
            snap.torque_enabled ? "ON (锁力)" : "OFF(卸力可手掰)",
-           snap.estop_latched  ? "YES(已触发!)" : "NO",
+           snap.estop_latched  ? "YES(悬停锁存!)" : "NO",
            snap.online_servo_count,
            ARM_JOINT_COUNT,
            snap.avg_bus_voltage_mv / 1000.0f,
-           snap.peak_temperature_c);
+           snap.peak_temperature_c,
+           s_arm->safety_cfg.enable_stall_guard ? "ON" : "OFF",
+           (unsigned long)snap.stall_event_count);
+    printf(" 停靠位角 : [%.1f°, %.1f°, %.1f°, %.1f°, %.1f°, %.1f°] (%s)\n",
+           s_arm->park_pose_deg[0], s_arm->park_pose_deg[1], s_arm->park_pose_deg[2],
+           s_arm->park_pose_deg[3], s_arm->park_pose_deg[4], s_arm->park_pose_deg[5],
+           snap.has_custom_park_pose ? "NVS标定" : "代码默认");
     printf("-------------------------------------------------------------------\n");
     printf(" %-13s | ID | 在线 | 当前角(°) | 目标角(°) | 原始步 | 零点步 | 负载(%%) | 电压(V) | 温度 | 电流(mA) | 运动 | 故障\n",
            "关节名称");
@@ -262,13 +268,28 @@ static int cmd_torque(int argc, char **argv)
 }
 
 /**
- * @brief `estop` 命令：立即急停卸力
+ * @brief `estop [unload]` / `freeze` 命令：紧急原地刹停悬停 (防掉臂砸机) 或强制断电卸力
  */
 static int cmd_estop(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "unload") == 0) {
+        arm_6dof_emergency_unload(s_arm);
+        return 0;
+    }
+    arm_6dof_emergency_stop(s_arm);
+    printf("提示: 机械臂已原地锁位悬停(防坠落砸机)。输入 `clear_estop` 可恢复运动；手扶稳后输入 `torque off` 可松开力矩。\n");
+    return 0;
+}
+
+/**
+ * @brief `freeze` 命令：原地柔顺刹停悬停（不锁存急停，随时可发下一条运动指令）
+ */
+static int cmd_freeze(int argc, char **argv)
+{
     (void)argc;
     (void)argv;
-    arm_6dof_emergency_stop(s_arm);
+    arm_6dof_freeze_hold(s_arm, false);
+    printf("机械臂已原地刹停并悬停支撑!\n");
     return 0;
 }
 
@@ -378,6 +399,34 @@ static int cmd_home(int argc, char **argv)
 }
 
 /**
+ * @brief `park [time_ms] [hold]` 命令 (方案 4)：平滑折叠回安全停靠位并在落座停稳后自动卸力
+ */
+static int cmd_park(int argc, char **argv)
+{
+    uint32_t duration_ms = 1200U;
+    bool relax_after     = true;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "hold") == 0) {
+            relax_after = false;
+        } else {
+            uint32_t val = (uint32_t)strtoul(argv[i], NULL, 10);
+            if (val >= 200U) {
+                duration_ms = val;
+            }
+        }
+    }
+
+    esp_err_t err = arm_6dof_park_and_relax(s_arm, duration_ms, relax_after);
+    if (err != ESP_OK) {
+        printf("停靠归位未完全完成 (%s)，为安全起见已保持当前支撑状态!\n", esp_err_to_name(err));
+        return 1;
+    }
+    printf("停靠完成! 当前扭矩状态: %s\n", relax_after ? "OFF (安全落座零功耗)" : "ON (保持锁力)");
+    return 0;
+}
+
+/**
  * @brief `grip <0..100> [torque_permille] [time_ms]` 命令：末端夹爪柔性控制
  */
 static int cmd_grip(int argc, char **argv)
@@ -402,13 +451,14 @@ static int cmd_grip(int argc, char **argv)
 }
 
 /**
- * @brief `calib` 命令：软件零点标定 (NVS)、硬件 2048 中位校准、方向极性设置与恢复默认
+ * @brief `calib` 命令：软件零点标定、安全折叠停靠位示教、硬件 2048 中位校准、方向极性设置与恢复默认
  */
 static int cmd_calib(int argc, char **argv)
 {
     if (argc < 2) {
         printf("用法:\n");
         printf("  calib zero                 - 将当前手掰摆放的 6 轴姿态设为 0° 零位并永久存入 ESP32 NVS\n");
+        printf("  calib set_park             - 将当前手掰折叠好的安全休息姿势设为 `park` 停靠位(存NVS并打印C宏)\n");
         printf("  calib hw_mid <关节号 1..6> - 向指定舵机发送 0x80 指令，将其内部编码器当前位置校准为 2048\n");
         printf("  calib dir <1..6> <1|-1>    - 设置指定关节旋转正方向极性 (+1 或 -1) 并存入 NVS\n");
         printf("  calib reset                - 清除 NVS 标定记录并恢复默认参数\n");
@@ -422,6 +472,19 @@ static int cmd_calib(int argc, char **argv)
             return 0;
         }
         printf("零点标定失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+
+    if (strcmp(argv[1], "set_park") == 0) {
+        esp_err_t err = arm_6dof_teach_park_pose_current(s_arm, true);
+        if (err == ESP_OK) {
+            printf("安全折叠停靠位已保存到 NVS! 如需硬编码固化进 `main/board_config.h`，可复制以下宏:\n");
+            for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+                printf("#define BOARD_PARK_J%u_DEG   %.1ff\n", (unsigned)(i + 1), s_arm->park_pose_deg[i]);
+            }
+            return 0;
+        }
+        printf("保存停靠位失败: %s\n", esp_err_to_name(err));
         return 1;
     }
 
@@ -588,9 +651,15 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
         },
         {
             .command = "estop",
-            .help    = "紧急停止：立即广播关闭全部 6 颗舵机力矩并锁存保护",
-            .hint    = NULL,
+            .help    = "紧急刹停：默认原地锁位悬停防砸机并锁存急停 (加 `unload` 参数则强制断电卸力)",
+            .hint    = "[unload]",
             .func    = &cmd_estop,
+        },
+        {
+            .command = "freeze",
+            .help    = "原地柔顺刹停悬停 (不锁存急停，消除超差堵转电流并稳托机械臂)",
+            .hint    = NULL,
+            .func    = &cmd_freeze,
         },
         {
             .command = "clear_estop",
@@ -623,6 +692,12 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
             .func    = &cmd_home,
         },
         {
+            .command = "park",
+            .help    = "一键安全折叠回停靠位，并在平稳落座后自动卸力 (零待机功耗防砸机)",
+            .hint    = "[time_ms] [hold]",
+            .func    = &cmd_park,
+        },
+        {
             .command = "grip",
             .help    = "控制末端夹爪开度百分比 (0=闭合, 100=全开) 及柔性夹持扭矩上限",
             .hint    = "<0..100> [torque_permille] [time_ms]",
@@ -630,8 +705,8 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
         },
         {
             .command = "calib",
-            .help    = "零点标定 (zero)、硬件 2048 校准 (hw_mid)、正反方向配置 (dir) 或重置 (reset)",
-            .hint    = "<zero|hw_mid|dir|reset> ...",
+            .help    = "零点标定 (zero)、停靠位标定 (set_park)、2048校准 (hw_mid)、方向 (dir) 或重置 (reset)",
+            .hint    = "<zero|set_park|hw_mid|dir|reset> ...",
             .func    = &cmd_calib,
         },
         {

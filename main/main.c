@@ -84,8 +84,15 @@ void app_main(void)
 
     /* Step 5: 初始化六轴机械臂运动控制层（默认安全卸力态，自动加载 NVS 标定） */
     ESP_ERROR_CHECK(arm_6dof_init(&s_robot_arm, &s_sts3215_drv, NULL, NULL, true));
+    if (!s_robot_arm.state.has_custom_park_pose) {
+        const float default_park_pose[ARM_JOINT_COUNT] = {
+            BOARD_PARK_J1_DEG, BOARD_PARK_J2_DEG, BOARD_PARK_J3_DEG,
+            BOARD_PARK_J4_DEG, BOARD_PARK_J5_DEG, BOARD_PARK_J6_DEG
+        };
+        arm_6dof_set_park_pose(&s_robot_arm, default_park_pose, false);
+    }
 
-    /* Step 6: 启动后台遥测轮询与过温/欠压/过载安全监控任务 */
+    /* Step 6: 启动后台遥测轮询与过温/欠压/250ms防堵转安全守护任务 */
     ESP_ERROR_CHECK(arm_6dof_start_monitor(&s_robot_arm,
                                            BOARD_MONITOR_TASK_PRIO,
                                            BOARD_MONITOR_TASK_STACK));

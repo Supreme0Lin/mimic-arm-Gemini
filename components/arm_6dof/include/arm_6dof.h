@@ -61,15 +61,25 @@ typedef struct {
 } arm_joint_config_t;
 
 /**
- * @brief 机械臂安全保护阈值配置结构体
+ * @brief 机械臂安全保护与智能防堵转配置结构体
  */
 typedef struct {
-    uint16_t min_bus_voltage_mv;    /*!< 12V 母线最低工作电压告警阈值 (默认 9500 mV = 9.5V，低于此值通常未开 12V 电源) */
+    uint16_t min_bus_voltage_mv;    /*!< 12V 母线最低工作电压告警阈值 (默认 9500 mV = 9.5V) */
     uint16_t max_bus_voltage_mv;    /*!< 12V 母线最高安全电压阈值 (默认 13500 mV = 13.5V) */
-    uint8_t  max_temperature_c;     /*!< 舵机内部过温急停阈值 (默认 70 °C) */
-    int32_t  max_current_ma;        /*!< 单轴持续过流告警阈值 (默认 2400 mA) */
-    uint32_t monitor_period_ms;     /*!< 后台安全与遥测轮询周期 (毫秒，默认 100ms 即 10Hz) */
-    bool     auto_estop_on_fault;   /*!< 检测到严重过温或硬件故障位时是否自动触发全臂卸力保护 */
+    uint8_t  max_temperature_c;     /*!< 舵机过温急停阈值 (默认 68 °C) */
+    uint8_t  critical_unload_temp_c;/*!< 极限防烧毁断电阈值 (默认 78 °C：仅超过此极限温度才卸力断电，日常故障一律原地悬停防砸机!) */
+    int32_t  max_current_ma;        /*!< 单轴峰值过流告警阈值 (默认 2200 mA) */
+    uint32_t monitor_period_ms;     /*!< 后台安全与遥测轮询周期 (毫秒，默认 50ms 即 20Hz 高频守护) */
+    bool     auto_estop_on_fault;   /*!< 检测到过温或硬件故障位时是否自动触发安全保护（默认触发 Freeze 原地悬停） */
+
+    /* --- 方案 3: 250ms 智能防堵转/碰撞回退保护参数 --- */
+    bool     enable_stall_guard;    /*!< 是否启用实时碰撞/顶死防堵转回退保护 (默认 true) */
+    int32_t  stall_current_ma;      /*!< 堵转电流判定阈值 (默认 1100 mA) */
+    int16_t  stall_load_permille;   /*!< 堵转负载千分比判定阈值 (默认 600 即 60.0% PWM 输出) */
+    int32_t  stall_pos_err_steps;   /*!< 判定未到位的最小步数误差阈值 (默认 25 步 ≈ 2.2°) */
+    int32_t  stall_max_speed_steps; /*!< 判定卡死停滞的最大速度绝对值阈值 (默认 35 steps/s) */
+    uint32_t stall_detect_time_ms;  /*!< 持续堵转触发回退的判定时长 (默认 250 ms，远早于舵机内部 2s 掉扭矩保护!) */
+    uint16_t hold_torque_permille;  /*!< 触发原地刹停/防堵转悬停后的安全维持扭矩千分比 (默认 700 = 70%，防砸机且不发烫) */
 } arm_safety_config_t;
 
 /**
@@ -79,6 +89,7 @@ typedef struct {
     float               current_angle_deg;  /*!< 根据最新编码器位置换算出的当前关节物理角度 (度) */
     float               target_angle_deg;   /*!< 最近一次下发的目标关节物理角度 (度) */
     int16_t             target_steps;       /*!< 最近一次下发的目标编码器步数 (0 ~ 4095) */
+    bool                stall_relieved;     /*!< 本关节近期是否触发过防堵转自动回退泄力标志 */
     sts3215_telemetry_t telemetry;          /*!< 底层舵机完整遥测原始物理量 (电压/温度/负载/电流/在线状态等) */
 } arm_joint_state_t;
 
@@ -87,7 +98,9 @@ typedef struct {
  */
 typedef struct {
     bool              torque_enabled;               /*!< 当前全臂逻辑力矩使能状态 */
-    bool              estop_latched;                /*!< 急停锁存标志（触发急停后需显式清除或重新上力才允许运动） */
+    bool              estop_latched;                /*!< 急停锁存标志（触发急停后需显式清除或重新运动恢复） */
+    bool              has_custom_park_pose;         /*!< 是否已加载用户标定的专属安全折叠停靠位 */
+    uint32_t          stall_event_count;            /*!< 系统启动以来累计成功拦截的堵转/碰撞回退次数 */
     uint8_t           online_servo_count;           /*!< 最近一轮扫描/轮询在线的舵机颗数 (正常应为 6) */
     uint16_t          avg_bus_voltage_mv;           /*!< 在线舵机汇报的平均母线供电电压 (mV) */
     uint8_t           peak_temperature_c;           /*!< 6 颗舵机中的最高温度 (°C) */
@@ -102,8 +115,10 @@ typedef struct {
     bool                 is_initialized;            /*!< 控制器是否已初始化 */
     sts3215_drv_t       *servo_drv;                 /*!< 底层 STS3215 驱动句柄 */
     arm_joint_config_t   joints_cfg[ARM_JOINT_COUNT]; /*!< 6 个关节的运动学与限位配置表 */
-    arm_safety_config_t  safety_cfg;                /*!< 安全保护配置 */
+    arm_safety_config_t  safety_cfg;                /*!< 安全保护与防堵转配置 */
     arm_state_snapshot_t state;                     /*!< 实时状态缓存 */
+    float                park_pose_deg[ARM_JOINT_COUNT]; /*!< 方案 4: 安全折叠停靠姿态角 (度，支持硬编码默认或 NVS 标定) */
+    uint64_t             stall_since_ms[ARM_JOINT_COUNT];/*!< 各关节进入疑似堵转状态的起始毫秒时间戳 (0 表示正常未堵转) */
     void                *state_mutex;               /*!< 保护 `state` 与 `joints_cfg` 并发读写的互斥锁 */
     void                *monitor_task_handle;       /*!< 后台监控 FreeRTOS 任务句柄 */
     volatile bool        monitor_running;           /*!< 后台监控任务运行控制标志 */
@@ -200,10 +215,26 @@ float arm_joint_steps_to_angle(const arm_joint_config_t *jcfg, int32_t steps);
  * ============================================================================ */
 
 /**
- * @brief 立即触发紧急停止 (Emergency Stop)
+ * @brief 方案 1 核心接口：原地柔顺刹停悬停 (Freeze Hold in Place) —— 防掉臂砸机!
  *
- * 以最高优先级发送 `0xFE` 广播卸力指令关闭全部 6 颗舵机输出力矩，并置位 `estop_latched = true`。
- * 锁存期间拒绝执行任何新的运动指令，直到调用 `arm_6dof_clear_estop()` 或重新执行 `arm_6dof_set_torque_all(true)`。
+ * 【核心机制】
+ * 与传统断电自由落体急停不同，本函数**绝不关闭大臂/小臂支撑扭矩**：
+ * 1. 第一时间同步采集全部 6 颗舵机当前的真实编码器位置步数；
+ * 2. 立即通过单帧 `SYNC_WRITE` 将所有在线舵机的目标位置覆写为其当前的真实物理位置，瞬间将位置误差清零；
+ * 3. 将承重关节动态扭矩调整为安全维持值 (`hold_torque_permille`, 默认 70%)，既稳稳托住机械臂不砸向桌面，
+ *    又让顶死限位或碰撞受阻的关节瞬间停止堵转发热！
+ *
+ * @param[inout] arm            机械臂控制器句柄
+ * @param[in]    latch_estop    是否同时置位 `estop_latched = true` 拦截后续运动指令（手动急停/严重故障传 true，单次防撞泄力可传 false）
+ * @return ESP_OK 或总线错误码
+ */
+esp_err_t arm_6dof_freeze_hold(arm_6dof_t *arm, bool latch_estop);
+
+/**
+ * @brief 立即触发安全紧急停止 (默认执行 `arm_6dof_freeze_hold(arm, true)` 原地锁位悬停，防止悬空坠落砸坏机械臂)
+ *
+ * 锁存期间拒绝执行新的运动指令，直到调用 `arm_6dof_clear_estop()` 或重新执行 `arm_6dof_set_torque_all(true)`。
+ * 若需要彻底松开力矩（手已扶稳机械臂），请调用 `arm_6dof_emergency_unload()` 或 `arm_6dof_set_torque_all(arm, false)`。
  *
  * @param[inout] arm  机械臂控制器句柄
  * @return ESP_OK 或总线错误码
@@ -211,7 +242,14 @@ float arm_joint_steps_to_angle(const arm_joint_config_t *jcfg, int32_t steps);
 esp_err_t arm_6dof_emergency_stop(arm_6dof_t *arm);
 
 /**
- * @brief 解除急停锁存状态（解除后仍保持卸力状态，需显式上力或发运动指令）
+ * @brief 紧急断电卸力 (广播关闭全部 6 颗舵机力矩并锁存急停)
+ *
+ * @warning 调用后机械臂将在重力作用下自由下落! 仅在机械臂已放置平稳、人手已扶住或舵机超过 78°C 极限高温防烧毁时调用!
+ */
+esp_err_t arm_6dof_emergency_unload(arm_6dof_t *arm);
+
+/**
+ * @brief 解除急停锁存状态
  */
 esp_err_t arm_6dof_clear_estop(arm_6dof_t *arm);
 
@@ -305,6 +343,38 @@ esp_err_t arm_6dof_set_gripper(arm_6dof_t *arm,
  * @return ESP_OK 或 ESP_ERR_INVALID_ARG
  */
 esp_err_t arm_6dof_set_speed_scale(arm_6dof_t *arm, uint16_t scale_percent);
+
+/**
+ * @brief 方案 4：配置安全折叠停靠位角度数组（可由 `board_config.h` 硬编码直接注入，或运行时更新）
+ *
+ * @param[inout] arm            机械臂控制器句柄
+ * @param[in]    park_angles    长度为 6 的折叠停靠关节角数组 (度)
+ * @param[in]    save_to_nvs    是否同时持久化写入 NVS Flash（代码硬编码初始化时传 false，手掰示教时可传 true）
+ * @return ESP_OK 或错误码
+ */
+esp_err_t arm_6dof_set_park_pose(arm_6dof_t *arm,
+                                 const float park_angles[ARM_JOINT_COUNT],
+                                 bool save_to_nvs);
+
+/**
+ * @brief 方案 4 辅助：将当前手掰摆放好的安全折叠收缩姿势设为停靠位（并可选写入 NVS）
+ */
+esp_err_t arm_6dof_teach_park_pose_current(arm_6dof_t *arm, bool save_to_nvs);
+
+/**
+ * @brief 方案 4 核心接口：一键安全折叠归位停靠，并在平稳到位后自动卸力 (`park`)
+ *
+ * 【执行流程】
+ * 1. 以柔和受控的速度将机械臂 6 个轴同步移动至 `park_pose_deg`（重心回落到底座支撑面上）；
+ * 2. 阻塞轮询等待各关节真正进入静止到位窗口（或到达安全超时上限），并在等待期间同样受防堵转保护；
+ * 3. 若 `relax_on_arrival == true`，确认停稳落座后自动关闭全部 6 轴扭矩，彻底消除待机电流与发热且绝不砸机！
+ *
+ * @param[inout] arm               机械臂控制器句柄
+ * @param[in]    duration_ms       折叠归位运动耗时 (毫秒，传 0 默认使用柔和的 1200ms)
+ * @param[in]    relax_on_arrival  到位停稳后是否自动关闭全部扭矩（日常停机/断电前强烈建议传 true）
+ * @return ESP_OK 或错误码
+ */
+esp_err_t arm_6dof_park_and_relax(arm_6dof_t *arm, uint32_t duration_ms, bool relax_on_arrival);
 
 /* ============================================================================
  * 4. 遥测刷新与状态读取 API

@@ -23,7 +23,9 @@ static const char *TAG = "arm_6dof";
 /* NVS 持久化存储命名空间与校验魔数 */
 #define ARM_NVS_NAMESPACE               "so101_arm"
 #define ARM_NVS_BLOB_KEY                "calib_v1"
+#define ARM_NVS_PARK_KEY                "park_v1"
 #define ARM_NVS_MAGIC                   0x534F3130UL /* "SO10" */
+#define ARM_NVS_PARK_MAGIC              0x5041524BUL /* "PARK" */
 
 /* 飞特舵机防暴冲最低安全速度 (切记: STS3215 的 Goal_Speed=0 代表不限速最大全速!) */
 #define ARM_MIN_SAFE_SPEED_STEPS_S      50U
@@ -41,6 +43,15 @@ typedef struct {
     uint16_t max_torque_permille[ARM_JOINT_COUNT];
     uint32_t checksum;
 } arm_nvs_calib_blob_t;
+
+/**
+ * @brief 存入 NVS 的专属安全折叠停靠位数据结构（独立 Key，不影响已有 calib_v1 零点记录）
+ */
+typedef struct {
+    uint32_t magic;
+    float    park_pose_deg[ARM_JOINT_COUNT];
+    uint32_t checksum;
+} arm_nvs_park_blob_t;
 
 /* ============================================================================
  * 内部线程锁辅助封装（兼容 ESP32 FreeRTOS 与宿主机纯 C 单元测试）
@@ -78,16 +89,20 @@ static void arm_mutex_unlock(arm_6dof_t *arm)
 #endif
 }
 
-static uint32_t arm_calc_blob_checksum(const arm_nvs_calib_blob_t *blob)
+static uint32_t arm_calc_fnv1a(const void *data, size_t len)
 {
-    const uint8_t *bytes = (const uint8_t *)blob;
-    const size_t len = offsetof(arm_nvs_calib_blob_t, checksum);
+    const uint8_t *bytes = (const uint8_t *)data;
     uint32_t hash = 2166136261UL; /* FNV-1a 32-bit 哈希校验 */
     for (size_t i = 0; i < len; ++i) {
         hash ^= bytes[i];
         hash *= 16777619UL;
     }
     return hash;
+}
+
+static uint32_t arm_calc_blob_checksum(const arm_nvs_calib_blob_t *blob)
+{
+    return arm_calc_fnv1a(blob, offsetof(arm_nvs_calib_blob_t, checksum));
 }
 
 static float arm_clamp_f(float val, float min_v, float max_v)
@@ -193,12 +208,22 @@ void arm_6dof_get_default_config(arm_joint_config_t out_joints_cfg[ARM_JOINT_COU
     }
 
     if (out_safety_cfg != NULL) {
-        out_safety_cfg->min_bus_voltage_mv  = 9500U;  /* 12V 舵机低于 9.5V 告警 */
-        out_safety_cfg->max_bus_voltage_mv  = 13500U; /* 高于 13.5V 过压告警 */
-        out_safety_cfg->max_temperature_c   = 70U;    /* 超过 70°C 过温保护 */
-        out_safety_cfg->max_current_ma      = 2400;   /* 2.4A 大电流告警 */
-        out_safety_cfg->monitor_period_ms   = 100U;   /* 10Hz 后台状态同步 */
-        out_safety_cfg->auto_estop_on_fault = true;   /* 严重过温/过载自动急停保护 */
+        out_safety_cfg->min_bus_voltage_mv    = 9500U;  /* 12V 舵机低于 9.5V 告警 */
+        out_safety_cfg->max_bus_voltage_mv    = 13500U; /* 高于 13.5V 过压告警 */
+        out_safety_cfg->max_temperature_c     = 68U;    /* 68°C 触发原地锁位悬停冷却告警 */
+        out_safety_cfg->critical_unload_temp_c= 78U;    /* 78°C 极限防烧毁断电阈值 */
+        out_safety_cfg->max_current_ma        = 2200;   /* 2.2A 大电流告警 */
+        out_safety_cfg->monitor_period_ms     = 50U;    /* 20Hz (50ms) 高频后台守护，确保 250ms 堵转精准捕获 */
+        out_safety_cfg->auto_estop_on_fault   = true;   /* 故障自动触发安全悬停保护 (不掉臂!) */
+
+        /* 方案 3: 250ms 智能防堵转/碰撞回退保护默认参数 */
+        out_safety_cfg->enable_stall_guard    = true;
+        out_safety_cfg->stall_current_ma      = 1100;   /* 电流 >= 1.1A 或负载 >= 60% 视为高应力受阻 */
+        out_safety_cfg->stall_load_permille   = 600;
+        out_safety_cfg->stall_pos_err_steps   = 25;     /* 位置未到位误差 >= 25 步 (约 2.2°) */
+        out_safety_cfg->stall_max_speed_steps = 35;     /* 实际转速 < 35 steps/s 视为顶死停滞 */
+        out_safety_cfg->stall_detect_time_ms  = 250U;   /* 持续 250ms 立即主动回退泄力 (远早于舵机内部 2s 卸载!) */
+        out_safety_cfg->hold_torque_permille  = 700U;   /* 悬停保护时维持 70% 扭矩，稳托自重且低功耗 */
     }
 }
 
@@ -243,6 +268,9 @@ float arm_joint_steps_to_angle(const arm_joint_config_t *jcfg, int32_t steps)
  * 2. 初始化、遥测采集与后台安全守护任务
  * ============================================================================ */
 
+/* 前置内部声明：从 NVS 加载专属停靠位 */
+static esp_err_t arm_load_park_pose_from_nvs(arm_6dof_t *arm);
+
 esp_err_t arm_6dof_init(arm_6dof_t *arm,
                         sts3215_drv_t *servo_drv,
                         const arm_joint_config_t joints_cfg[ARM_JOINT_COUNT],
@@ -263,6 +291,10 @@ esp_err_t arm_6dof_init(arm_6dof_t *arm,
     memcpy(arm->joints_cfg, (joints_cfg != NULL) ? joints_cfg : def_joints, sizeof(arm->joints_cfg));
     arm->safety_cfg = (safety_cfg != NULL) ? *safety_cfg : def_safety;
 
+    /* 默认折叠安全停靠位 (J1=0°, J2=-75°大臂后收落座, J3=+80°小臂折叠贴拢, J4=+45°手腕微收, J5=0°, J6=10°微合) */
+    const float default_park[ARM_JOINT_COUNT] = { 0.0f, -75.0f, 80.0f, 45.0f, 0.0f, 10.0f };
+    memcpy(arm->park_pose_deg, default_park, sizeof(arm->park_pose_deg));
+
     arm->state_mutex = arm_mutex_create();
     if (arm->state_mutex == NULL) {
         return ESP_ERR_NO_MEM;
@@ -271,13 +303,16 @@ esp_err_t arm_6dof_init(arm_6dof_t *arm,
     arm->is_initialized      = true;
     arm->speed_scale_percent = 100U;
 
-    /* 若启用 NVS，尝试加载历史零点标定数据 */
+    /* 若启用 NVS，尝试加载历史零点标定数据与专属停靠位数据 */
     if (load_nvs_calib) {
         esp_err_t nvs_err = arm_6dof_load_calib_from_nvs(arm);
         if (nvs_err == ESP_OK) {
             ESP_LOGI(TAG, "已从 NVS 加载机械臂历史标定参数");
         } else {
             ESP_LOGI(TAG, "NVS 中暂无历史标定数据，使用默认关节参数 (中位=2048)");
+        }
+        if (arm_load_park_pose_from_nvs(arm) == ESP_OK) {
+            ESP_LOGI(TAG, "已从 NVS 加载用户标定的专属安全折叠停靠位");
         }
     }
 
@@ -317,6 +352,66 @@ esp_err_t arm_6dof_init(arm_6dof_t *arm,
     return ESP_OK;
 }
 
+/**
+ * @brief 内部核心辅助：根据已读取的实时遥测步数，将所有在线舵机立刻原地刹停悬停（不重新读总线，零延迟防砸机）
+ */
+static esp_err_t arm_apply_freeze_from_current_state(arm_6dof_t *arm, bool latch_estop)
+{
+    sts3215_pos_goal_t hold_goals[ARM_JOINT_COUNT];
+    uint8_t            goal_cnt = 0;
+    uint16_t           hold_torque = 700U;
+    uint8_t            online_ids[ARM_JOINT_COUNT];
+
+    arm_mutex_lock(arm);
+    hold_torque = arm->safety_cfg.hold_torque_permille;
+    if (hold_torque < 300U || hold_torque > 1000U) {
+        hold_torque = 700U;
+    }
+
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        arm->stall_since_ms[i] = 0ULL;
+        if (arm->state.joints[i].telemetry.online) {
+            int16_t cur_steps = (int16_t)arm->state.joints[i].telemetry.position_steps;
+            if (cur_steps < STS3215_MIN_POS_STEP) cur_steps = STS3215_MIN_POS_STEP;
+            if (cur_steps > STS3215_MAX_POS_STEP) cur_steps = STS3215_MAX_POS_STEP;
+
+            arm->state.joints[i].target_steps     = cur_steps;
+            arm->state.joints[i].target_angle_deg = arm->state.joints[i].current_angle_deg;
+            arm->state.joints[i].stall_relieved   = true;
+
+            online_ids[goal_cnt]                = arm->joints_cfg[i].servo_id;
+            hold_goals[goal_cnt].id             = arm->joints_cfg[i].servo_id;
+            hold_goals[goal_cnt].position_steps = cur_steps;
+            hold_goals[goal_cnt].speed_steps_s  = 600U;
+            hold_goals[goal_cnt].acc            = 180U;
+            goal_cnt++;
+        }
+    }
+    arm->state.torque_enabled = (goal_cnt > 0U);
+    if (latch_estop) {
+        arm->state.estop_latched = true;
+    }
+    arm_mutex_unlock(arm);
+
+    if (goal_cnt == 0U) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    /* 1. 先单帧 SYNC_WRITE 将 6 轴目标位置立即收回当前真实角度，瞬间消除堵转误差与大电流! */
+    esp_err_t err = sts3215_sync_write_pos_ex(arm->servo_drv, hold_goals, goal_cnt);
+
+    /* 2. 将承重关节动态扭矩收敛到安全维持值 (默认 70%，夹爪取更小值)，稳托机械臂且长期悬停不发烫 */
+    for (uint8_t k = 0; k < goal_cnt; ++k) {
+        uint16_t limit = hold_torque;
+        if (online_ids[k] == arm->joints_cfg[ARM_JOINT_GRIPPER].servo_id &&
+            arm->joints_cfg[ARM_JOINT_GRIPPER].max_torque_permille < limit) {
+            limit = arm->joints_cfg[ARM_JOINT_GRIPPER].max_torque_permille;
+        }
+        sts3215_set_torque_limit(arm->servo_drv, online_ids[k], limit);
+    }
+    return err;
+}
+
 esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_snap)
 {
     if (arm == NULL || !arm->is_initialized) {
@@ -342,44 +437,154 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
                                                 tels,
                                                 &ok_cnt);
 
-    uint32_t volt_sum_mv = 0;
-    uint8_t  peak_temp   = 0;
-    bool     severe_fault = false;
+    const uint64_t now_ms = sts_hal_millis();
+    uint32_t volt_sum_mv       = 0;
+    uint8_t  peak_temp         = 0;
+    bool     need_critical_off = false;
+    bool     need_freeze_estop = false;
+    bool     stall_triggered   = false;
+
+    /* 记录需要单独执行防堵转微回退的关节动作 (在锁外下发总线指令避免长时间占锁) */
+    struct {
+        bool     active;
+        size_t   joint_idx;
+        uint8_t  servo_id;
+        int16_t  relief_steps;
+        uint16_t hold_torque;
+        int32_t  curr_ma;
+        int16_t  load_pm;
+    } relief_list[ARM_JOINT_COUNT];
+    memset(relief_list, 0, sizeof(relief_list));
 
     arm_mutex_lock(arm);
+    const arm_safety_config_t scfg = arm->safety_cfg;
+
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         arm->state.joints[i].telemetry = tels[i];
-        if (tels[i].online) {
-            arm->state.joints[i].current_angle_deg =
-                arm_joint_steps_to_angle(&arm->joints_cfg[i], tels[i].position_steps);
-            volt_sum_mv += tels[i].voltage_mv;
-            if (tels[i].temperature_c > peak_temp) {
-                peak_temp = tels[i].temperature_c;
+        if (!tels[i].online) {
+            arm->stall_since_ms[i] = 0ULL;
+            continue;
+        }
+
+        arm->state.joints[i].current_angle_deg =
+            arm_joint_steps_to_angle(&arm->joints_cfg[i], tels[i].position_steps);
+        volt_sum_mv += tels[i].voltage_mv;
+        if (tels[i].temperature_c > peak_temp) {
+            peak_temp = tels[i].temperature_c;
+        }
+
+        /* A. 极限防烧毁检查 (>= 78°C 才允许真正断电卸力) */
+        if (scfg.critical_unload_temp_c > 0U &&
+            tels[i].temperature_c >= scfg.critical_unload_temp_c) {
+            need_critical_off = true;
+        }
+        /* B. 常规过温或硬件过载/过流故障位检查 -> 触发方案 1 原地锁位悬停 (绝不掉臂砸机!) */
+        else if (tels[i].temperature_c >= scfg.max_temperature_c ||
+                 (tels[i].fault_flags & (STS_FAULT_OVER_TEMP | STS_FAULT_OVER_CURRENT | STS_FAULT_OVERLOAD))) {
+            need_freeze_estop = true;
+        }
+
+        /*
+         * C. 方案 3: 250ms 智能防堵转/碰撞回退检测 (仅在扭矩使能且非夹爪关节上启用，因为夹爪夹紧物体本就会受阻)
+         * 判定条件:
+         *   1. 距离目标步数误差 |target - pos| >= stall_pos_err_steps (默认 25 步 ≈ 2.2°)
+         *   2. 电机正承受高应力: |电流| >= stall_current_ma (1100mA) 或 |负载| >= stall_load_permille (60%)
+         *   3. 输出轴已被卡死几乎不转: |实际速度| <= stall_max_speed_steps (35 steps/s)
+         *   4. 上述状态持续时间 >= stall_detect_time_ms (默认 250ms)
+         */
+        if (scfg.enable_stall_guard && arm->state.torque_enabled && i != ARM_JOINT_GRIPPER) {
+            const int32_t signed_err = (int32_t)arm->state.joints[i].target_steps - tels[i].position_steps;
+            const int32_t abs_err    = abs(signed_err);
+            const int32_t abs_curr   = abs(tels[i].current_ma);
+            const int32_t abs_load   = abs((int)tels[i].load_permille);
+            const int32_t abs_spd    = abs(tels[i].speed_steps_s);
+
+            const bool high_effort = (abs_curr >= scfg.stall_current_ma) ||
+                                     (abs_load >= (int32_t)scfg.stall_load_permille);
+            const bool stuck_still = (abs_err >= scfg.stall_pos_err_steps) &&
+                                     (abs_spd <= scfg.stall_max_speed_steps);
+
+            if (high_effort && stuck_still) {
+                if (arm->stall_since_ms[i] == 0ULL) {
+                    arm->stall_since_ms[i] = now_ms;
+                } else if ((now_ms - arm->stall_since_ms[i]) >= (uint64_t)scfg.stall_detect_time_ms) {
+                    /*
+                     * 捕获到真实顶死/碰撞!
+                     * 立即把该关节目标位置撤回到当前真实位置，并朝受阻反方向微退 8 步 (约 0.7°) 彻底释放结构件挤压应力!
+                     */
+                    int32_t backoff = (signed_err > 0) ? -8 : 8;
+                    int32_t safe_pos = tels[i].position_steps + backoff;
+                    if (safe_pos < STS3215_MIN_POS_STEP) safe_pos = STS3215_MIN_POS_STEP;
+                    if (safe_pos > STS3215_MAX_POS_STEP) safe_pos = STS3215_MAX_POS_STEP;
+
+                    arm->state.joints[i].target_steps      = (int16_t)safe_pos;
+                    arm->state.joints[i].target_angle_deg  = arm_joint_steps_to_angle(&arm->joints_cfg[i], safe_pos);
+                    arm->state.joints[i].stall_relieved    = true;
+                    arm->state.stall_event_count          += 1U;
+                    arm->stall_since_ms[i]                 = 0ULL;
+
+                    relief_list[i].active       = true;
+                    relief_list[i].joint_idx    = i;
+                    relief_list[i].servo_id     = arm->joints_cfg[i].servo_id;
+                    relief_list[i].relief_steps = (int16_t)safe_pos;
+                    relief_list[i].hold_torque  = scfg.hold_torque_permille;
+                    relief_list[i].curr_ma      = tels[i].current_ma;
+                    relief_list[i].load_pm      = tels[i].load_permille;
+                    stall_triggered             = true;
+                }
+            } else {
+                arm->stall_since_ms[i] = 0ULL;
             }
-            /* 检查严重过温或硬件过流/过载/过温故障位 */
-            if (tels[i].temperature_c >= arm->safety_cfg.max_temperature_c ||
-                (tels[i].fault_flags & (STS_FAULT_OVER_TEMP | STS_FAULT_OVER_CURRENT | STS_FAULT_OVERLOAD))) {
-                severe_fault = true;
-            }
+        } else {
+            arm->stall_since_ms[i] = 0ULL;
         }
     }
 
     arm->state.online_servo_count = ok_cnt;
     arm->state.avg_bus_voltage_mv = (ok_cnt > 0) ? (uint16_t)(volt_sum_mv / ok_cnt) : 0U;
     arm->state.peak_temperature_c = peak_temp;
-    arm->state.last_update_ms     = sts_hal_millis();
+    arm->state.last_update_ms     = now_ms;
 
+    const bool run_auto_freeze = need_freeze_estop && scfg.auto_estop_on_fault && !arm->state.estop_latched;
     if (out_snap != NULL) {
         *out_snap = arm->state;
     }
-    const bool need_auto_estop = severe_fault &&
-                                 arm->safety_cfg.auto_estop_on_fault &&
-                                 !arm->state.estop_latched;
     arm_mutex_unlock(arm);
 
-    if (need_auto_estop) {
-        ESP_LOGE(TAG, "检测到舵机过温/过流/过载保护故障! 自动触发全臂紧急卸力保护!");
-        arm_6dof_emergency_stop(arm);
+    /* 优先级 1: 若温度突破 78°C 芯片烧毁红线，才执行断电卸力 */
+    if (need_critical_off) {
+        ESP_LOGE(TAG, "!!! 舵机温度达到危险极值 (%u°C >= %u°C)，执行紧急断电卸力防烧毁 !!!",
+                 peak_temp, scfg.critical_unload_temp_c);
+        arm_6dof_emergency_unload(arm);
+        return err;
+    }
+
+    /* 优先级 2: 若触发硬件过载/过流/68°C温升告警，执行方案 1 原地锁位悬停 (防掉臂砸机 + 瞬间降流) */
+    if (run_auto_freeze) {
+        ESP_LOGW(TAG, "检测到舵机过流/过载/温升告警! 已执行 [Freeze Hold 原地锁位悬停]，防止机械臂坠落并消除堵转电流!");
+        arm_apply_freeze_from_current_state(arm, true);
+        if (out_snap != NULL) {
+            arm_6dof_get_cached_state(arm, out_snap);
+        }
+        return err;
+    }
+
+    /* 优先级 3: 若 250ms 防堵转保护捕获到顶死限位或半途碰撞，主动微回退泄力并保持全臂支撑 */
+    if (stall_triggered) {
+        for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+            if (relief_list[i].active) {
+                sts3215_set_torque_limit(arm->servo_drv, relief_list[i].servo_id, relief_list[i].hold_torque);
+                sts3215_write_pos_ex(arm->servo_drv, relief_list[i].servo_id, relief_list[i].relief_steps, 500U, 150U);
+                ESP_LOGW(TAG, "[防堵转保护触发] %s (ID=%u, 电流=%ldmA, 负载=%.1f%%) 疑似顶到限位或障碍物! 已自动微退泄力并原地悬停支撑",
+                         local_cfg[i].name,
+                         relief_list[i].servo_id,
+                         (long)relief_list[i].curr_ma,
+                         relief_list[i].load_pm / 10.0f);
+            }
+        }
+        if (out_snap != NULL) {
+            arm_6dof_get_cached_state(arm, out_snap);
+        }
     }
 
     return err;
@@ -398,14 +603,16 @@ esp_err_t arm_6dof_get_cached_state(arm_6dof_t *arm, arm_state_snapshot_t *out_s
 
 #ifndef STS_HOST_UNIT_TEST
 /**
- * @brief 后台安全监控与遥测同步 FreeRTOS 任务函数
+ * @brief 后台安全监控与遥测同步 FreeRTOS 任务函数 (20Hz 实时守护)
  */
 static void arm_monitor_task_entry(void *arg)
 {
     arm_6dof_t *arm = (arm_6dof_t *)arg;
     uint32_t low_volt_warn_divider = 0;
 
-    ESP_LOGI(TAG, "后台安全监控任务已启动 (周期=%lu ms)", (unsigned long)arm->safety_cfg.monitor_period_ms);
+    ESP_LOGI(TAG, "后台安全与防堵转守护任务已启动 (周期=%lu ms, 堵转回退阈值=%lu ms)",
+             (unsigned long)arm->safety_cfg.monitor_period_ms,
+             (unsigned long)arm->safety_cfg.stall_detect_time_ms);
 
     while (arm->monitor_running) {
         arm_state_snapshot_t snap;
@@ -414,8 +621,8 @@ static void arm_monitor_task_entry(void *arg)
         if ((err == ESP_OK || err == ESP_ERR_INVALID_RESPONSE) && snap.online_servo_count > 0) {
             if (snap.avg_bus_voltage_mv > 0 &&
                 snap.avg_bus_voltage_mv < arm->safety_cfg.min_bus_voltage_mv) {
-                /* 每隔 50 次轮询（约 5 秒）提示一次欠压，避免刷屏 */
-                if ((low_volt_warn_divider++ % 50U) == 0U) {
+                /* 每隔 100 次轮询（约 5 秒）提示一次欠压，避免刷屏 */
+                if ((low_volt_warn_divider++ % 100U) == 0U) {
                     ESP_LOGW(TAG, "12V 母线电压偏低: %.2f V (阈值 %.2f V)，请检查 12V 电源适配器!",
                              snap.avg_bus_voltage_mv / 1000.0f,
                              arm->safety_cfg.min_bus_voltage_mv / 1000.0f);
@@ -475,24 +682,56 @@ esp_err_t arm_6dof_stop_monitor(arm_6dof_t *arm)
 }
 
 /* ============================================================================
- * 3. 急停、扭矩控制与时间对齐多轴同步运动规划实现
+ * 3. 急停(原地锁位悬停)、扭矩控制与时间对齐多轴同步运动规划实现
  * ============================================================================ */
 
-esp_err_t arm_6dof_emergency_stop(arm_6dof_t *arm)
+esp_err_t arm_6dof_freeze_hold(arm_6dof_t *arm, bool latch_estop)
 {
     if (arm == NULL || !arm->is_initialized) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* 第一时间向总线广播 0xFE 关闭所有舵机扭矩输出 */
+    /* 先快速同步一次最新真实编码器位置（此时暂时屏蔽自动触发递归），再把目标全部锁回当前位置 */
+    arm_mutex_lock(arm);
+    const bool saved_auto = arm->safety_cfg.auto_estop_on_fault;
+    arm->safety_cfg.auto_estop_on_fault = false;
+    arm_mutex_unlock(arm);
+
+    arm_6dof_refresh_telemetry(arm, NULL);
+
+    arm_mutex_lock(arm);
+    arm->safety_cfg.auto_estop_on_fault = saved_auto;
+    arm_mutex_unlock(arm);
+
+    esp_err_t err = arm_apply_freeze_from_current_state(arm, latch_estop);
+    ESP_LOGW(TAG, ">>> [Freeze Hold 原地刹停已执行] 6轴已锁定在当前姿态悬停支撑 (防坠落砸机, 急停锁存=%s) <<<",
+             latch_estop ? "YES" : "NO");
+    return err;
+}
+
+esp_err_t arm_6dof_emergency_stop(arm_6dof_t *arm)
+{
+    /* 方案 1: 默认急停采用 Freeze Hold 原地柔顺刹停悬停，彻底告别断电自由落体砸坏机械臂! */
+    return arm_6dof_freeze_hold(arm, true);
+}
+
+esp_err_t arm_6dof_emergency_unload(arm_6dof_t *arm)
+{
+    if (arm == NULL || !arm->is_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     esp_err_t err = sts3215_set_torque(arm->servo_drv, STS_BROADCAST_ID, false);
 
     arm_mutex_lock(arm);
     arm->state.torque_enabled = false;
     arm->state.estop_latched  = true;
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        arm->stall_since_ms[i] = 0ULL;
+    }
     arm_mutex_unlock(arm);
 
-    ESP_LOGW(TAG, ">>> 紧急停止已执行! 全臂已卸力并进入急停锁存状态 <<<");
+    ESP_LOGW(TAG, ">>> [紧急卸力已执行] 全臂扭矩已关闭并锁存急停 (请注意手扶防止下落) <<<");
     return err;
 }
 
@@ -616,8 +855,18 @@ esp_err_t arm_6dof_move_single_joint(arm_6dof_t *arm,
         ESP_LOGE(TAG, "当前处于急停锁存态，拒绝执行运动指令! 请先执行 clear_estop 或 torque on");
         return ESP_ERR_INVALID_STATE;
     }
+    const bool was_torque_on = arm->state.torque_enabled;
+    arm_mutex_unlock(arm);
+
+    /* 若此前整臂处于卸力态，单动某一个轴前先将全部承重支撑轴锁定在当前位置，防止单轴动作反作用力导致大臂下坠! */
+    if (!was_torque_on) {
+        arm_6dof_set_torque_all(arm, true);
+    }
+
+    arm_mutex_lock(arm);
     const arm_joint_config_t jcfg = arm->joints_cfg[joint_index];
     const uint16_t scale_pct      = arm->speed_scale_percent;
+    const bool need_restore       = arm->state.joints[joint_index].stall_relieved;
     int32_t start_steps = arm->state.joints[joint_index].telemetry.online
                               ? arm->state.joints[joint_index].telemetry.position_steps
                               : arm->state.joints[joint_index].target_steps;
@@ -652,11 +901,18 @@ esp_err_t arm_6dof_move_single_joint(arm_6dof_t *arm,
                                       &acc_cmd);
     }
 
+    /* 仅当该轴此前触发过 Freeze/防堵转降扭保护时，才恢复其额定动态扭矩上限，避免覆盖夹爪自定义限扭 */
+    if (need_restore) {
+        sts3215_set_torque_limit(arm->servo_drv, jcfg.servo_id, jcfg.max_torque_permille);
+    }
+
     esp_err_t err = sts3215_write_pos_ex(arm->servo_drv, jcfg.servo_id, goal_steps, speed_cmd, acc_cmd);
     if (err == ESP_OK) {
         arm_mutex_lock(arm);
         arm->state.joints[joint_index].target_angle_deg = clamped_deg;
         arm->state.joints[joint_index].target_steps     = goal_steps;
+        arm->state.joints[joint_index].stall_relieved   = false;
+        arm->stall_since_ms[joint_index]                = 0ULL;
         arm->state.torque_enabled                       = true;
         arm_mutex_unlock(arm);
     }
@@ -673,12 +929,13 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
 
     arm_joint_config_t local_cfg[ARM_JOINT_COUNT];
     int32_t start_steps[ARM_JOINT_COUNT];
+    bool    need_restore_torque[ARM_JOINT_COUNT];
     uint16_t scale_pct = 100U;
 
     arm_mutex_lock(arm);
     if (arm->state.estop_latched) {
         arm_mutex_unlock(arm);
-        ESP_LOGE(TAG, "急停锁存中，拒绝执行六轴联动! 请先解除急停");
+        ESP_LOGE(TAG, "急停锁存中，拒绝执行六轴联动! 请先解除急停 (clear_estop)");
         return ESP_ERR_INVALID_STATE;
     }
     scale_pct = arm->speed_scale_percent;
@@ -687,6 +944,7 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
         start_steps[i] = arm->state.joints[i].telemetry.online
                              ? arm->state.joints[i].telemetry.position_steps
                              : arm->state.joints[i].target_steps;
+        need_restore_torque[i] = arm->state.joints[i].stall_relieved;
     }
     arm_mutex_unlock(arm);
 
@@ -709,6 +967,9 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
             smax = ARM_MIN_SAFE_SPEED_STEPS_S;
         }
         eff_max_spd[i] = (uint16_t)smax;
+        if (need_restore_torque[i]) {
+            sts3215_set_torque_limit(arm->servo_drv, local_cfg[i].servo_id, local_cfg[i].max_torque_permille);
+        }
     }
 
     /*
@@ -753,6 +1014,8 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
         for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
             arm->state.joints[i].target_angle_deg = clamped_deg[i];
             arm->state.joints[i].target_steps     = goal_steps[i];
+            arm->state.joints[i].stall_relieved   = false;
+            arm->stall_since_ms[i]                = 0ULL;
         }
         arm->state.torque_enabled = true;
         arm_mutex_unlock(arm);
@@ -787,7 +1050,21 @@ esp_err_t arm_6dof_set_gripper(arm_6dof_t *arm,
     const float ratio = arm_clamp_f(open_percent, 0.0f, 100.0f) / 100.0f;
 
     arm_mutex_lock(arm);
+    const bool estop     = arm->state.estop_latched;
+    const bool torque_on = arm->state.torque_enabled;
+    arm_mutex_unlock(arm);
+
+    if (estop) {
+        ESP_LOGE(TAG, "急停锁存中，拒绝执行夹爪指令! 请先执行 clear_estop");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!torque_on) {
+        arm_6dof_set_torque_all(arm, true);
+    }
+
+    arm_mutex_lock(arm);
     const arm_joint_config_t gcfg = arm->joints_cfg[ARM_JOINT_GRIPPER];
+    arm->state.joints[ARM_JOINT_GRIPPER].stall_relieved = false;
     arm_mutex_unlock(arm);
 
     const uint16_t limit_to_apply = (torque_permille > 0U) ? torque_permille : gcfg.max_torque_permille;
@@ -810,6 +1087,200 @@ esp_err_t arm_6dof_set_speed_scale(arm_6dof_t *arm, uint16_t scale_percent)
     arm_mutex_unlock(arm);
     ESP_LOGI(TAG, "全局运动速度倍率已更新为 %u%%", scale_percent);
     return ESP_OK;
+}
+
+/* ============================================================================
+ * 方案 4: 安全折叠停靠位 (Park Pose) 设置、手掰示教与一键归位自动卸力实现
+ * ============================================================================ */
+
+static esp_err_t arm_save_park_pose_to_nvs(arm_6dof_t *arm)
+{
+    arm_nvs_park_blob_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.magic = ARM_NVS_PARK_MAGIC;
+
+    arm_mutex_lock(arm);
+    memcpy(blob.park_pose_deg, arm->park_pose_deg, sizeof(blob.park_pose_deg));
+    arm_mutex_unlock(arm);
+
+    blob.checksum = arm_calc_fnv1a(&blob, offsetof(arm_nvs_park_blob_t, checksum));
+
+#ifndef STS_HOST_UNIT_TEST
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(ARM_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_blob(handle, ARM_NVS_PARK_KEY, &blob, sizeof(blob));
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+#else
+    (void)blob;
+    return ESP_OK;
+#endif
+}
+
+static esp_err_t arm_load_park_pose_from_nvs(arm_6dof_t *arm)
+{
+#ifndef STS_HOST_UNIT_TEST
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(ARM_NVS_NAMESPACE, NVS_READONLY, &handle);
+    if (err != ESP_OK) {
+        return err;
+    }
+    arm_nvs_park_blob_t blob;
+    size_t len = sizeof(blob);
+    err = nvs_get_blob(handle, ARM_NVS_PARK_KEY, &blob, &len);
+    nvs_close(handle);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (len != sizeof(blob) ||
+        blob.magic != ARM_NVS_PARK_MAGIC ||
+        blob.checksum != arm_calc_fnv1a(&blob, offsetof(arm_nvs_park_blob_t, checksum))) {
+        return ESP_ERR_INVALID_CRC;
+    }
+
+    arm_mutex_lock(arm);
+    memcpy(arm->park_pose_deg, blob.park_pose_deg, sizeof(arm->park_pose_deg));
+    arm->state.has_custom_park_pose = true;
+    arm_mutex_unlock(arm);
+    return ESP_OK;
+#else
+    (void)arm;
+    return ESP_ERR_NOT_FOUND;
+#endif
+}
+
+esp_err_t arm_6dof_set_park_pose(arm_6dof_t *arm,
+                                 const float park_angles[ARM_JOINT_COUNT],
+                                 bool save_to_nvs)
+{
+    if (arm == NULL || !arm->is_initialized || park_angles == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    arm_mutex_lock(arm);
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        arm->park_pose_deg[i] = arm_clamp_f(park_angles[i],
+                                            arm->joints_cfg[i].min_angle_deg,
+                                            arm->joints_cfg[i].max_angle_deg);
+    }
+    if (save_to_nvs) {
+        arm->state.has_custom_park_pose = true;
+    }
+    arm_mutex_unlock(arm);
+
+    if (save_to_nvs) {
+        return arm_save_park_pose_to_nvs(arm);
+    }
+    return ESP_OK;
+}
+
+esp_err_t arm_6dof_teach_park_pose_current(arm_6dof_t *arm, bool save_to_nvs)
+{
+    if (arm == NULL || !arm->is_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    arm_state_snapshot_t snap;
+    esp_err_t err = arm_6dof_refresh_telemetry(arm, &snap);
+    if (err != ESP_OK || snap.online_servo_count != ARM_JOINT_COUNT) {
+        ESP_LOGE(TAG, "保存停靠位失败: 需要全部 6 颗舵机在线 (当前在线 %u/6)", snap.online_servo_count);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    float current_pose[ARM_JOINT_COUNT];
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        current_pose[i] = snap.joints[i].current_angle_deg;
+    }
+
+    err = arm_6dof_set_park_pose(arm, current_pose, save_to_nvs);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "已将当前折叠姿态记录为安全停靠位: [%.1f, %.1f, %.1f, %.1f, %.1f, %.1f]°",
+                 arm->park_pose_deg[0], arm->park_pose_deg[1], arm->park_pose_deg[2],
+                 arm->park_pose_deg[3], arm->park_pose_deg[4], arm->park_pose_deg[5]);
+    }
+    return err;
+}
+
+esp_err_t arm_6dof_park_and_relax(arm_6dof_t *arm, uint32_t duration_ms, bool relax_on_arrival)
+{
+    if (arm == NULL || !arm->is_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    float target_park[ARM_JOINT_COUNT];
+    uint32_t prev_stall_cnt = 0;
+
+    arm_mutex_lock(arm);
+    memcpy(target_park, arm->park_pose_deg, sizeof(target_park));
+    prev_stall_cnt = arm->state.stall_event_count;
+    arm_mutex_unlock(arm);
+
+    const uint32_t move_ms = (duration_ms > 0U) ? duration_ms : 1200U;
+    ESP_LOGI(TAG, "正在平滑折叠回安全停靠位 (耗时 %lu ms)...", (unsigned long)move_ms);
+
+    esp_err_t err = arm_6dof_move_joints_sync(arm, target_park, move_ms);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    /*
+     * 轮询等待全部关节平稳到位:
+     * - 判定到位条件: 各在线关节误差 < 35 步 (约 3°) 且舵机 is_moving == false；
+     * - 安全保护: 若归位途中触发了急停或防堵转保护，立即中止自动卸力，保持原地悬停防止半空掉臂!
+     */
+    const uint64_t wait_budget_ms = (uint64_t)move_ms + 900ULL;
+    const uint64_t start_ms       = sts_hal_millis();
+    uint8_t settled_streak        = 0;
+
+    while ((sts_hal_millis() - start_ms) < wait_budget_ms) {
+        sts_hal_delay_ms(40U);
+
+        arm_state_snapshot_t snap;
+        if (arm->monitor_running) {
+            arm_6dof_get_cached_state(arm, &snap);
+        } else {
+            arm_6dof_refresh_telemetry(arm, &snap);
+        }
+
+        if (snap.estop_latched || snap.stall_event_count > prev_stall_cnt) {
+            ESP_LOGW(TAG, "停靠途中检测到受阻或急停，已中止自动卸力并维持当前支撑姿态!");
+            return ESP_ERR_INVALID_STATE;
+        }
+
+        bool all_settled = (snap.online_servo_count > 0U);
+        for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+            if (!snap.joints[i].telemetry.online) {
+                continue;
+            }
+            const int32_t pos_err = abs((int)snap.joints[i].target_steps - snap.joints[i].telemetry.position_steps);
+            if (pos_err > 35 || snap.joints[i].telemetry.is_moving) {
+                all_settled = false;
+                break;
+            }
+        }
+
+        if (all_settled) {
+            settled_streak++;
+            if (settled_streak >= 2U) {
+                break; /* 连续两次确认停稳落座 */
+            }
+        } else {
+            settled_streak = 0;
+        }
+    }
+
+    if (relax_on_arrival) {
+        err = arm_6dof_set_torque_all(arm, false);
+        ESP_LOGI(TAG, "机械臂已平稳落座停靠位并自动关闭全部扭矩 (零待机功耗/零发热)");
+    }
+    return err;
 }
 
 /* ============================================================================
