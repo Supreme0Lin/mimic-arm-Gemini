@@ -460,11 +460,52 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
     const arm_safety_config_t scfg = arm->safety_cfg;
 
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
-        arm->state.joints[i].telemetry = tels[i];
         if (!tels[i].online) {
+            arm->state.joints[i].telemetry.online = false;
             arm->stall_since_ms[i] = 0ULL;
             continue;
         }
+
+        /*
+         * 【第 1 重防护：总线瞬态干扰错包守门员 (Physical Plausibility & Slew Filter)】
+         * 飞特单字节累加和 Checksum 在 6 轴大电流齐动瞬间，偶发双字节互补位翻转可能“伪通过”校验（例如读出 150°C 假温度）。
+         * 物理边界校验：
+         *   1. STS3215 片上 NTC 有效量程为 1°C ~ 100°C（读出 0°C 或 >100°C 如 150°C 必为错包！）
+         *   2. 12V 母线供电有效物理窗口 4.5V ~ 18.0V（超出必为错包！）
+         *   3. 单圈绝对位置必须在 0 ~ 4095 之间
+         *   4. 热力学惯性约束：单次 50ms 轮询内真实芯片温升绝不可能突变超过 ±15°C！
+         * 若命中以上任一异常，判定本帧为半双工电磁干扰废包，直接丢弃本帧并沿用上一帧干净遥测，绝不误触发断电掉臂！
+         */
+        const bool impossible_frame =
+            (tels[i].temperature_c == 0U || tels[i].temperature_c > 100U) ||
+            (tels[i].voltage_mv < 4500U  || tels[i].voltage_mv > 18000U)  ||
+            (tels[i].position_steps < STS3215_MIN_POS_STEP || tels[i].position_steps > STS3215_MAX_POS_STEP);
+
+        const uint8_t prev_temp = arm->last_valid_temp_c[i];
+        const bool impossible_temp_jump =
+            (prev_temp > 0U) && (abs((int)tels[i].temperature_c - (int)prev_temp) > 15);
+
+        if (impossible_frame || impossible_temp_jump) {
+            ESP_LOGW(TAG, "[遥测滤波] 丢弃 %s (ID=%u) 疑似总线干扰错包 (读出 Temp=%u°C, 上次=%u°C, Volt=%umV, Pos=%ld)",
+                     arm->joints_cfg[i].name,
+                     arm->joints_cfg[i].servo_id,
+                     tels[i].temperature_c,
+                     prev_temp,
+                     tels[i].voltage_mv,
+                     (long)tels[i].position_steps);
+            if (arm->state.joints[i].telemetry.online) {
+                /* 保留上一帧干净物理量参与统计，防止状态表闪烁 */
+                volt_sum_mv += arm->state.joints[i].telemetry.voltage_mv;
+                if (arm->state.joints[i].telemetry.temperature_c > peak_temp) {
+                    peak_temp = arm->state.joints[i].telemetry.temperature_c;
+                }
+            }
+            continue;
+        }
+
+        /* 通过合理性校验，更新有效历史温度与实时状态 */
+        arm->last_valid_temp_c[i]      = tels[i].temperature_c;
+        arm->state.joints[i].telemetry = tels[i];
 
         arm->state.joints[i].current_angle_deg =
             arm_joint_steps_to_angle(&arm->joints_cfg[i], tels[i].position_steps);
@@ -473,15 +514,33 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
             peak_temp = tels[i].temperature_c;
         }
 
-        /* A. 极限防烧毁检查 (>= 78°C 才允许真正断电卸力) */
+        /*
+         * 【第 2 重防护：多周期连续确认防抖滤波 (Consecutive Sample Debounce)】
+         * A. 极限防烧毁断电 (>= 78°C)：必须连续 8 次有效采样 (约 400ms) 均稳定 >= 78°C 才允许真正断电卸力！
+         * B. 常规过温 (>= 68°C) 或硬件过流/过载故障位：必须连续 4 次有效采样 (约 200ms) 才触发 Freeze Hold 悬停！
+         */
         if (scfg.critical_unload_temp_c > 0U &&
             tels[i].temperature_c >= scfg.critical_unload_temp_c) {
-            need_critical_off = true;
+            if (arm->critical_temp_streak[i] < 250U) {
+                arm->critical_temp_streak[i]++;
+            }
+            if (arm->critical_temp_streak[i] >= 8U) {
+                need_critical_off = true;
+            }
+        } else {
+            arm->critical_temp_streak[i] = 0U;
         }
-        /* B. 常规过温或硬件过载/过流故障位检查 -> 触发方案 1 原地锁位悬停 (绝不掉臂砸机!) */
-        else if (tels[i].temperature_c >= scfg.max_temperature_c ||
-                 (tels[i].fault_flags & (STS_FAULT_OVER_TEMP | STS_FAULT_OVER_CURRENT | STS_FAULT_OVERLOAD))) {
-            need_freeze_estop = true;
+
+        if (tels[i].temperature_c >= scfg.max_temperature_c ||
+            (tels[i].fault_flags & (STS_FAULT_OVER_TEMP | STS_FAULT_OVER_CURRENT | STS_FAULT_OVERLOAD))) {
+            if (arm->fault_estop_streak[i] < 250U) {
+                arm->fault_estop_streak[i]++;
+            }
+            if (arm->fault_estop_streak[i] >= 4U) {
+                need_freeze_estop = true;
+            }
+        } else {
+            arm->fault_estop_streak[i] = 0U;
         }
 
         /*
@@ -541,7 +600,7 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
     }
 
     arm->state.online_servo_count = ok_cnt;
-    arm->state.avg_bus_voltage_mv = (ok_cnt > 0) ? (uint16_t)(volt_sum_mv / ok_cnt) : 0U;
+    arm->state.avg_bus_voltage_mv = (ok_cnt > 0 && volt_sum_mv > 0) ? (uint16_t)(volt_sum_mv / ok_cnt) : arm->state.avg_bus_voltage_mv;
     arm->state.peak_temperature_c = peak_temp;
     arm->state.last_update_ms     = now_ms;
 
@@ -551,9 +610,9 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
     }
     arm_mutex_unlock(arm);
 
-    /* 优先级 1: 若温度突破 78°C 芯片烧毁红线，才执行断电卸力 */
+    /* 优先级 1: 若真实有效温度连续 8 次采样稳定突破 78°C 芯片烧毁红线，才执行断电卸力 */
     if (need_critical_off) {
-        ESP_LOGE(TAG, "!!! 舵机温度达到危险极值 (%u°C >= %u°C)，执行紧急断电卸力防烧毁 !!!",
+        ESP_LOGE(TAG, "!!! 舵机真实温度持续达到危险极值 (%u°C >= %u°C)，执行紧急断电卸力防烧毁 !!!",
                  peak_temp, scfg.critical_unload_temp_c);
         arm_6dof_emergency_unload(arm);
         return err;
@@ -727,7 +786,9 @@ esp_err_t arm_6dof_emergency_unload(arm_6dof_t *arm)
     arm->state.torque_enabled = false;
     arm->state.estop_latched  = true;
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
-        arm->stall_since_ms[i] = 0ULL;
+        arm->stall_since_ms[i]       = 0ULL;
+        arm->critical_temp_streak[i] = 0U;
+        arm->fault_estop_streak[i]   = 0U;
     }
     arm_mutex_unlock(arm);
 
@@ -742,6 +803,10 @@ esp_err_t arm_6dof_clear_estop(arm_6dof_t *arm)
     }
     arm_mutex_lock(arm);
     arm->state.estop_latched = false;
+    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
+        arm->critical_temp_streak[i] = 0U;
+        arm->fault_estop_streak[i]   = 0U;
+    }
     arm_mutex_unlock(arm);
     ESP_LOGI(TAG, "急停锁存已解除");
     return ESP_OK;

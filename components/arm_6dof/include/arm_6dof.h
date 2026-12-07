@@ -119,6 +119,9 @@ typedef struct {
     arm_state_snapshot_t state;                     /*!< 实时状态缓存 */
     float                park_pose_deg[ARM_JOINT_COUNT]; /*!< 方案 4: 安全折叠停靠姿态角 (度，支持硬编码默认或 NVS 标定) */
     uint64_t             stall_since_ms[ARM_JOINT_COUNT];/*!< 各关节进入疑似堵转状态的起始毫秒时间戳 (0 表示正常未堵转) */
+    uint8_t              last_valid_temp_c[ARM_JOINT_COUNT];   /*!< 各关节最近一次通过物理合理性校验的真实温度 (°C，防单帧错包) */
+    uint8_t              critical_temp_streak[ARM_JOINT_COUNT];/*!< 各关节连续检测到极限高温 (>=78°C) 的防抖确认计数 */
+    uint8_t              fault_estop_streak[ARM_JOINT_COUNT];  /*!< 各关节连续检测到常规过温/硬件故障位的防抖确认计数 */
     void                *state_mutex;               /*!< 保护 `state` 与 `joints_cfg` 并发读写的互斥锁 */
     void                *monitor_task_handle;       /*!< 后台监控 FreeRTOS 任务句柄 */
     volatile bool        monitor_running;           /*!< 后台监控任务运行控制标志 */

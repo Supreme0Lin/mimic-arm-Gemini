@@ -332,6 +332,34 @@ static int test_freeze_stall_guard_and_park(void)
                 fabsf(arm_limited.joints_cfg[ARM_JOINT_BASE_YAW].max_angle_deg - 75.0f) < 0.01f,
                 "重置 NVS 零点标定时必须保留代码硬编码的安全角度限位!");
 
+    /* --- D. 测试总线瞬态 150°C 干扰错包过滤与连续 8 次采样过温防抖 (杜绝大跨度齐动瞬间误断电掉臂!) --- */
+    TEST_ASSERT(arm_6dof_set_torque_all(&arm_limited, true) == ESP_OK, "开启全臂力矩失败");
+    /* 1) 注入物理上不可能的 150°C 伪校验错包 (复现用户实机 6 轴齐动瞬间的 150°C 毛刺) */
+    g_sim_bus.servos[2].mem[STS_REG_PRESENT_TEMPERATURE] = 150U;
+    arm_6dof_refresh_telemetry(&arm_limited, NULL);
+    TEST_ASSERT(arm_limited.state.torque_enabled == true && !arm_limited.state.estop_latched,
+                "150°C 明显超出 NTC 量程的干扰错包必须被直接丢弃，绝不能误触发断电卸力掉臂!");
+
+    /* 2) 注入上次 32°C -> 突跳到 82°C (+50°C 单步突变 > 15°C 热惯性上限) 的错包，同样必须被拦截 */
+    g_sim_bus.servos[2].mem[STS_REG_PRESENT_TEMPERATURE] = 82U;
+    arm_6dof_refresh_telemetry(&arm_limited, NULL);
+    TEST_ASSERT(arm_limited.state.torque_enabled == true && !arm_limited.state.estop_latched,
+                "50ms 内从 32°C 突跳至 82°C 违背热力学惯性，必须作为干扰毛刺拦截!");
+
+    /* 3) 模拟真实渐进升温 (45 -> 58 -> 70 -> 80°C) 并持续 8 次采样 >= 78°C，验证真实过热依然可靠保护 */
+    const uint8_t ramp_temps[] = { 45U, 58U, 70U, 80U };
+    for (size_t k = 0; k < sizeof(ramp_temps); ++k) {
+        g_sim_bus.servos[2].mem[STS_REG_PRESENT_TEMPERATURE] = ramp_temps[k];
+        arm_6dof_refresh_telemetry(&arm_limited, NULL);
+    }
+    /* 刚到 80°C 第 1 次，尚未满 8 次防抖，不应立即断电 */
+    TEST_ASSERT(arm_limited.state.torque_enabled == true, "刚达 80°C 第 1 次采样时尚处于防抖确认期");
+    for (int k = 0; k < 7; ++k) {
+        arm_6dof_refresh_telemetry(&arm_limited, NULL);
+    }
+    TEST_ASSERT(arm_limited.state.torque_enabled == false && arm_limited.state.estop_latched == true,
+                "真实渐进升温并连续 8 次确认 >= 78°C 后，必须可靠执行紧急卸力防烧毁!");
+
     printf("  -> PASS\n");
     return 0;
 }
