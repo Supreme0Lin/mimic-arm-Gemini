@@ -1,0 +1,21 @@
+{
+  "name": "so101-digital-twin-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "SO-101 六轴开源机械臂 3D 数字孪生与 WebSocket 实时控制系统",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173"
+  },
+  "dependencies": {
+    "three": "^0.170.0",
+    "urdf-loader": "^0.12.6"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.14",
+    "tailwindcss": "^4.0.14",
+    "vite": "^6.2.0"
+  }
+}

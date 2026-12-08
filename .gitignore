@@ -4,6 +4,9 @@ sdkconfig.old
 managed_components/
 dependencies.lock
 host_test/build/
+web/node_modules/
+web/dist/
 .vscode/
 *.pyc
 __pycache__/
+

@@ -28,6 +28,7 @@
 #include "esp_console.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
+#include "arm_web_server.h"
 
 #ifndef CONFIG_ESP_CONSOLE_UART_NUM
 #define CONFIG_ESP_CONSOLE_UART_NUM 0
@@ -758,6 +759,68 @@ static int cmd_measure(int argc, char **argv)
     return 0;
 }
 
+/**
+ * @brief `wifi` 命令：查看 3D 数字孪生 WebSocket 地址，或免重烧动态配置路由器 Wi-Fi 存入 NVS
+ */
+static int cmd_wifi(int argc, char **argv)
+{
+    if (argc < 2 || strcmp(argv[1], "status") == 0) {
+        arm_web_server_status_t st;
+        arm_web_server_get_status(&st);
+        const char *mode_str = st.sta_connected ? "路由器 STA (局域网已连接)"
+                             : (st.ap_active ? "SoftAP 热点直连模式" : "正在连接路由器...");
+
+        printf("\n==================== 3D 数字孪生 Wi-Fi / WebSocket 状态 ====================\n");
+        printf(" 服务状态   : %s\n", st.is_running ? "运行中 (Running)" : "未启动");
+        printf(" 网络模式   : %s\n", mode_str);
+        printf(" 当前 SSID  : %s\n", st.active_ssid[0] ? st.active_ssid : "(未设置)");
+        printf(" 本机 IP    : %s\n", st.ip_addr);
+        if (st.http_port == 80U) {
+            printf(" 网页端地址 : ws://%s/ws\n", st.ip_addr);
+        } else {
+            printf(" 网页端地址 : ws://%s:%u/ws\n", st.ip_addr, st.http_port);
+        }
+        printf(" 在线浏览器 : %lu 个客户端\n", (unsigned long)st.ws_client_count);
+        printf("----------------------------------------------------------------------------\n");
+        printf(" 配网指令   : wifi set <路由器SSID> <密码>  (自动存入 NVS 并立即联网)\n");
+        printf(" 热点直连   : wifi ap                       (切换为 SO101-Arm-AP 热点 192.168.4.1)\n");
+        printf(" 清除配网   : wifi clear                    (擦除 NVS 保存的 Wi-Fi 密码)\n");
+        printf("============================================================================\n\n");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "set") == 0) {
+        if (argc < 3) {
+            printf("用法: wifi set <SSID> [密码]\n");
+            return 1;
+        }
+        const char *ssid = argv[2];
+        const char *pass = (argc >= 4) ? argv[3] : "";
+        esp_err_t err = arm_web_server_set_sta_credentials(ssid, pass);
+        if (err == ESP_OK) {
+            printf("已将 Wi-Fi \"%s\" 保存至 NVS 并开始后台联网，稍后可输入 `wifi` 查看分配到的 IP 地址!\n", ssid);
+            return 0;
+        }
+        printf("设置 Wi-Fi 失败: %s\n", esp_err_to_name(err));
+        return 1;
+    }
+
+    if (strcmp(argv[1], "ap") == 0) {
+        esp_err_t err = arm_web_server_switch_to_ap();
+        printf("切换至 SoftAP 热点模式 (ws://192.168.4.1/ws): %s\n", esp_err_to_name(err));
+        return (err == ESP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "clear") == 0) {
+        arm_web_server_clear_saved_wifi();
+        printf("已清除 NVS 中保存的动态 Wi-Fi 配置\n");
+        return 0;
+    }
+
+    printf("未知 wifi 子命令，输入 `wifi` 查看当前 IP 与配网用法\n");
+    return 1;
+}
+
 /* ============================================================================
  * 注册全部命令并启动 ESP-IDF Console REPL
  * ============================================================================ */
@@ -783,6 +846,12 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
             .help    = "刷新并显示 6 轴机械臂角度、安全限位、步数、负载、电压、温度、电流与故障表",
             .hint    = NULL,
             .func    = &cmd_status,
+        },
+        {
+            .command = "wifi",
+            .help    = "查看 3D 数字孪生 WebSocket 地址，或使用 `wifi set <ssid> <pass>` 免重烧配网",
+            .hint    = "[status|set <ssid> <pass>|ap|clear]",
+            .func    = &cmd_wifi,
         },
         {
             .command = "measure",
@@ -858,7 +927,7 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
         },
         {
             .command = "home",
-            .help    = "平滑返回标定零位姿态 (J1~J5 = 0°)",
+            .help    = "平滑返回标定零位姿态 (J1~J6 = 0°，含夹爪归位)",
             .hint    = "[time_ms]",
             .func    = &cmd_home,
         },

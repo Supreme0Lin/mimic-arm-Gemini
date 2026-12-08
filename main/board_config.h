@@ -80,37 +80,59 @@ extern "C" {
  *   在 `idf.py monitor` 终端输入一次 `measure`，双手将 6 个关节在顺畅范围内左右掰到底，
  *   终端会自动扣除 4.0° 安全缓冲余量并打印出下面这 12 行 `#define` 代码，直接复制替换此处即可！
  * ============================================================================ */
-#define BOARD_J1_MIN_DEG               -105.0f   /* J1 底座水平旋转最小角 */
-#define BOARD_J1_MAX_DEG                105.0f   /* J1 底座水平旋转最大角 */
+#define BOARD_J1_MIN_DEG               -111.5f   /* J1 底座水平旋转最小角 (真机实测校准) */
+#define BOARD_J1_MAX_DEG                117.5f   /* J1 底座水平旋转最大角 */
 
-#define BOARD_J2_MIN_DEG                -90.0f   /* J2 肩部大臂俯仰最小角 */
-#define BOARD_J2_MAX_DEG                 90.0f   /* J2 肩部大臂俯仰最大角 */
+#define BOARD_J2_MIN_DEG                  3.5f   /* J2 肩部大臂俯仰最小角 (折叠缓冲位) */
+#define BOARD_J2_MAX_DEG                207.0f   /* J2 肩部大臂俯仰最大角 */
 
-#define BOARD_J3_MIN_DEG                -90.0f   /* J3 肘部小臂屈伸最小角 */
-#define BOARD_J3_MAX_DEG                 90.0f   /* J3 肘部小臂屈伸最大角 */
+#define BOARD_J3_MIN_DEG               -162.0f   /* J3 肘部小臂屈伸最小角 (向前展开) */
+#define BOARD_J3_MAX_DEG                 -4.0f   /* J3 肘部小臂屈伸最大角 (折叠缓冲位) */
 
-#define BOARD_J4_MIN_DEG                -88.0f   /* J4 腕部俯仰最小角 */
-#define BOARD_J4_MAX_DEG                 88.0f   /* J4 腕部俯仰最大角 */
+#define BOARD_J4_MIN_DEG               -176.5f   /* J4 腕部俯仰最小角 */
+#define BOARD_J4_MAX_DEG                 20.5f   /* J4 腕部俯仰最大角 */
 
-#define BOARD_J5_MIN_DEG               -155.0f   /* J5 腕部旋转最小角 */
-#define BOARD_J5_MAX_DEG                155.0f   /* J5 腕部旋转最大角 */
+#define BOARD_J5_MIN_DEG                -90.0f   /* J5 腕部旋转最小角 (防缠线安全范围) */
+#define BOARD_J5_MAX_DEG                 90.0f   /* J5 腕部旋转最大角 (防缠线安全范围) */
 
-#define BOARD_J6_MIN_DEG                  0.0f   /* J6 夹爪全闭基准角 */
-#define BOARD_J6_MAX_DEG                 85.0f   /* J6 夹爪最大张开安全角 */
+#define BOARD_J6_MIN_DEG                 -3.0f   /* J6 夹爪全闭基准角 */
+#define BOARD_J6_MAX_DEG                121.0f   /* J6 夹爪最大张开安全角 */
 
 /* ============================================================================
  * 5. 方案 4: 默认安全折叠停靠位角度宏 (单位: 度)
  * 说明:
- * - 当在终端执行 `park` 时，机械臂会先慢速折叠回该安全重心姿态，停稳落座后再自动关闭全部扭矩。
- * - 如果你在终端用 `calib set_park` 手掰标定过专属停靠位，系统会优先使用你标定的姿势，
- *   并打印出对应的 C 宏数值，你也可以随时填回下方宏中永久固化在代码里！
+ * - 当在终端或网页执行 `park` 时，机械臂会先慢速折叠回该安全重心姿态，停稳落座后再自动关闭全部扭矩。
+ * - 如果你在终端用 `calib set_park` 手掰标定过专属停靠位，系统会优先使用你标定的姿势。
  * ============================================================================ */
-#define BOARD_PARK_J1_DEG               0.0f
-#define BOARD_PARK_J2_DEG              -75.0f
-#define BOARD_PARK_J3_DEG               80.0f
-#define BOARD_PARK_J4_DEG               45.0f
-#define BOARD_PARK_J5_DEG               0.0f
-#define BOARD_PARK_J6_DEG               10.0f
+#define BOARD_PARK_J1_DEG                 0.0f
+#define BOARD_PARK_J2_DEG                 3.5f
+#define BOARD_PARK_J3_DEG                -4.0f
+#define BOARD_PARK_J4_DEG                20.5f
+#define BOARD_PARK_J5_DEG                 0.0f
+#define BOARD_PARK_J6_DEG                10.0f
+
+/* ============================================================================
+ * 6. Wi-Fi 与 WebSocket 3D 数字孪生实时服务配置
+ * 说明:
+ * - 你既可以直接在下方填入路由器 Wi-Fi 名称与密码，也可以免重烧固件、直接在 `idf.py monitor`
+ *   串口终端输入 `wifi set <SSID> <密码>` 动态保存到 NVS 并立即联网！
+ * - 若未配置路由器 Wi-Fi 或连接超时 (约 10 秒)，ESP32-S3 会自动开启 SoftAP 热点:
+ *   SSID = `SO101-Arm-AP`, 密码 = `12345678`, WebSocket 地址 = `ws://192.168.4.1/ws`
+ * ============================================================================ */
+#define BOARD_WIFI_STA_SSID             ""
+#define BOARD_WIFI_STA_PASS             ""
+#define BOARD_WIFI_STA_MAX_RETRY        6U
+
+#define BOARD_WIFI_AP_SSID              "SO101-Arm-AP"
+#define BOARD_WIFI_AP_PASS              "12345678"
+#define BOARD_WIFI_AP_CHANNEL           1U
+#define BOARD_WIFI_AP_MAX_CONN          4U
+
+/** WebSocket 与 HTTP 状态服务端口 (默认 80 -> ws://<ESP32_IP>/ws，若改为 81 则为 ws://<ESP32_IP>:81/ws) */
+#define BOARD_WEB_SERVER_PORT           80U
+
+/** 实时状态广播周期 (ms)：100ms = 10Hz 推送 6 轴角度/电压/电流/负载/温度至 3D 数字孪生前端 */
+#define BOARD_WS_BROADCAST_PERIOD_MS    100U
 
 #ifdef __cplusplus
 }

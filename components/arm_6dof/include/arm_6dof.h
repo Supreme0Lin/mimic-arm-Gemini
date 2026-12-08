@@ -313,10 +313,10 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
                                     uint32_t duration_ms);
 
 /**
- * @brief 一键平滑回到标定零位姿态 (`J1..J5 = 0°`, 夹爪保持当前开度或回到半开安全位)
+ * @brief 一键平滑回到标定零位姿态 (`J1..J6 = 0°`，受各轴硬编码安全限位自然钳位保护)
  *
  * @param[inout] arm          机械臂控制器句柄
- * @param[in]    duration_ms  回零耗时 (毫秒，推荐 >= 1500ms)
+ * @param[in]    duration_ms  回零耗时 (毫秒，推荐 >= 650ms)
  * @return ESP_OK 或错误码
  */
 esp_err_t arm_6dof_move_home(arm_6dof_t *arm, uint32_t duration_ms);

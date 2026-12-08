@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>SO-101 6-DOF 数字孪生与实时控制中心 | ESP32-S3</title>
+    <meta
+      name="description"
+      content="SO-101 六轴开源机械臂 3D 数字孪生与 WebSocket 实时双向控制系统，支持 Three.js URDF/程序化双引擎渲染、40ms 节流精准联动与手掰真机示教录制。"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-stone-950 text-stone-100 antialiased selection:bg-amber-500/30 selection:text-amber-200 overflow-x-hidden">
+    <!-- 顶部全局导航与遥测状态栏 -->
+    <header
+      id="top-header"
+      class="sticky top-0 z-30 border-b border-stone-800/90 bg-stone-950/90 backdrop-blur-md px-3 sm:px-5 py-2.5"
+    >
+      <div class="max-w-[1920px] mx-auto flex flex-wrap items-center justify-between gap-3">
+        <!-- 品牌标题与模型引擎状态 -->
+        <div class="flex items-center gap-3">
+          <div class="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400 font-mono font-bold text-sm">
+            S1
+          </div>
+          <div>
+            <h1 class="text-sm sm:text-base font-semibold tracking-tight text-stone-100 flex items-center gap-2">
+              SO-101 六轴机械臂数字孪生控制台
+              <span
+                id="model-source-badge"
+                class="text-[11px] font-mono font-medium px-2 py-0.5 rounded bg-stone-800 text-stone-300 border border-stone-700/70"
+              >
+                程序化高精几何体
+              </span>
+            </h1>
+            <p class="text-[11px] text-stone-400 hidden sm:block">
+              Feetech STS3215 × 6 · 1Mbps UART1 · ESP-IDF v6.1 安全闭环控制
+            </p>
+          </div>
+        </div>
+
+        <!-- 实时整机母线指标芯片组 -->
+        <div class="flex flex-wrap items-center gap-2 sm:gap-3 text-xs font-mono">
+          <div class="px-2.5 py-1 rounded-md bg-stone-900 border border-stone-800 flex items-center gap-1.5" title="在线舵机数量">
+            <span class="text-stone-400">舵机</span>
+            <span id="metric-online" class="font-semibold text-stone-200">--/6</span>
+          </div>
+          <div class="px-2.5 py-1 rounded-md bg-stone-900 border border-stone-800 flex items-center gap-1.5" title="12V 母线实时供电电压">
+            <span class="text-stone-400">母线</span>
+            <span id="metric-voltage" class="font-semibold text-emerald-400">--.-- V</span>
+          </div>
+          <div class="px-2.5 py-1 rounded-md bg-stone-900 border border-stone-800 flex items-center gap-1.5" title="全臂最高舵机温度">
+            <span class="text-stone-400">峰值温</span>
+            <span id="metric-temp" class="font-semibold text-stone-200">-- °C</span>
+          </div>
+          <div class="px-2.5 py-1 rounded-md bg-stone-900 border border-stone-800 flex items-center gap-1.5" title="250ms 防堵转保护累计拦截次数">
+            <span class="text-stone-400">防堵转</span>
+            <span id="metric-stall" class="font-semibold text-stone-200">0</span>
+          </div>
+          <div class="px-2.5 py-1 rounded-md bg-stone-900 border border-stone-800 flex items-center gap-1.5" title="WebSocket 往返网络延迟">
+            <span class="text-stone-400">RTT</span>
+            <span id="metric-rtt" class="font-semibold text-sky-400">-- ms</span>
+          </div>
+        </div>
+
+        <!-- WebSocket 连接输入区 -->
+        <div class="flex items-center gap-2 w-full lg:w-auto justify-end">
+          <div class="flex items-center gap-1.5 px-2 py-1 rounded-md bg-stone-900 border border-stone-800 flex-1 lg:flex-initial">
+            <span id="ws-status-dot" class="w-2 h-2 rounded-full bg-stone-500 shrink-0"></span>
+            <input
+              id="ws-url-input"
+              type="text"
+              spellcheck="false"
+              placeholder="ws://192.168.4.1/ws 或输入 ESP32 IP"
+              class="bg-transparent text-xs font-mono text-stone-100 placeholder-stone-500 focus:outline-none w-full lg:w-52"
+            />
+          </div>
+          <button
+            id="btn-ws-connect"
+            type="button"
+            class="px-3 py-1.5 rounded-md text-xs font-medium bg-amber-500 hover:bg-amber-400 text-stone-950 transition cursor-pointer shrink-0"
+          >
+            连接真机
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 急停锁存 / 防堵转触发 醒目安全横幅 (默认隐藏) -->
+    <div
+      id="safety-alert-banner"
+      class="hidden bg-red-950/90 border-b border-red-800/80 px-4 py-2 text-xs text-red-100"
+    >
+      <div class="max-w-[1920px] mx-auto flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="inline-block w-2 h-2 rounded-full bg-red-400 animate-ping"></span>
+          <span id="safety-alert-text" class="font-medium">
+            安全保护已激活：机械臂处于 Freeze Hold 原地锁位悬停状态（已稳托防坠落，拒绝新运动指令）。
+          </span>
+        </div>
+        <button
+          id="btn-banner-clear-estop"
+          type="button"
+          class="px-3 py-1 rounded bg-red-500 hover:bg-red-400 text-stone-950 font-semibold transition cursor-pointer"
+        >
+          解除急停锁存 (Clear E-Stop)
+        </button>
+      </div>
+    </div>
+
+    <!-- 主工作区：左侧 3D 数字孪生视口 + 右侧工业级操控与示教面板 -->
+    <main class="max-w-[1920px] mx-auto grid grid-cols-1 lg:grid-cols-12 min-h-[calc(100vh-57px)]">
+      <!-- 左侧 3D 渲染视口 (占 7 列) -->
+      <section class="lg:col-span-7 xl:col-span-8 relative min-h-[440px] sm:min-h-[540px] lg:min-h-full bg-stone-950 flex flex-col border-b lg:border-b-0 lg:border-r border-stone-800/90">
+        <!-- Three.js Canvas 挂载容器 -->
+        <div id="viewport-canvas-wrap" class="relative flex-1 w-full h-full overflow-hidden">
+          <!-- 视口左上角：工作模式快速切换器 -->
+          <div class="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-2">
+            <div class="inline-flex rounded-lg bg-stone-900/90 backdrop-blur border border-stone-800 p-1 shadow-lg">
+              <button
+                id="mode-btn-control"
+                type="button"
+                class="px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer bg-amber-500 text-stone-950"
+              >
+                虚拟控真机 (Control)
+              </button>
+              <button
+                id="mode-btn-follow"
+                type="button"
+                class="px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer text-stone-300 hover:text-stone-100"
+              >
+                跟随真机示教 (Sync Real)
+              </button>
+            </div>
+
+            <div
+              id="torque-state-pill"
+              class="px-2.5 py-1.5 rounded-lg bg-stone-900/90 backdrop-blur border border-stone-800 text-[11px] font-mono text-stone-300"
+            >
+              力矩: 离线仿真
+            </div>
+          </div>
+
+          <!-- 视口右上角：视角复位、幽灵真机对比、导入本地 URDF/STL、零位视觉校准 -->
+          <div class="absolute top-3 right-3 z-10 flex flex-wrap items-center gap-1.5 justify-end">
+            <button
+              id="btn-reset-camera"
+              type="button"
+              title="复位 3D 相机视角"
+              class="px-2.5 py-1.5 rounded-lg bg-stone-900/90 hover:bg-stone-800 backdrop-blur border border-stone-800 text-xs text-stone-200 transition cursor-pointer"
+            >
+              复位视角
+            </button>
+            <button
+              id="btn-toggle-axes"
+              type="button"
+              title="显示/隐藏各关节旋转轴辅助环"
+              class="px-2.5 py-1.5 rounded-lg bg-stone-900/90 hover:bg-stone-800 backdrop-blur border border-stone-800 text-xs text-stone-200 transition cursor-pointer"
+            >
+              关节轴环: 开
+            </button>
+            <label
+              for="urdf-folder-input"
+              title="选择本地包含 .urdf 和 .stl 的文件夹即时加载网格模型"
+              class="px-2.5 py-1.5 rounded-lg bg-stone-900/90 hover:bg-stone-800 backdrop-blur border border-stone-800 text-xs text-stone-200 transition cursor-pointer"
+            >
+              导入 URDF/STL
+            </label>
+            <input
+              id="urdf-folder-input"
+              type="file"
+              webkitdirectory
+              directory
+              multiple
+              class="hidden"
+            />
+            <button
+              id="btn-open-kinematics-modal"
+              type="button"
+              title="微调 3D 模型与真机折叠零位的偏置映射"
+              class="px-2.5 py-1.5 rounded-lg bg-stone-900/90 hover:bg-stone-800 backdrop-blur border border-stone-800 text-xs text-stone-300 transition cursor-pointer"
+            >
+              模型校准
+            </button>
+          </div>
+
+          <!-- 视口左下角：末端执行器 (TCP) 实时三维空间坐标与操作提示 -->
+          <div class="absolute bottom-3 left-3 z-10 pointer-events-none flex flex-col gap-1">
+            <div class="px-3 py-1.5 rounded-lg bg-stone-900/85 backdrop-blur border border-stone-800/90 text-[11px] font-mono text-stone-300">
+              <span>末端坐标 TCP (mm): </span>
+              <span id="tcp-coords-readout" class="text-amber-300">X: +0  Y: +0  Z: +0</span>
+            </div>
+            <div class="text-[11px] text-stone-500 px-1">
+              左键旋转 · 滚轮缩放 · 右键平移 | 橙色=目标指令角 · 青色指示=真机实测角
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧控制与数字孪生面板 (占 5 列) -->
+      <aside class="lg:col-span-5 xl:col-span-4 bg-stone-925 flex flex-col max-h-none lg:max-h-[calc(100vh-57px)] lg:overflow-y-auto">
+        <div class="p-3.5 sm:p-4 space-y-4">
+          <!-- 1. 紧急保护与快捷动作区 -->
+          <section aria-label="快捷安全操作" class="rounded-xl bg-stone-900/90 border border-stone-800 p-3.5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-stone-400">
+                安全闭环与快捷姿态
+              </h2>
+              <span id="ws-throttle-indicator" class="text-[11px] font-mono text-stone-500">
+                节流 40ms · 就绪
+              </span>
+            </div>
+
+            <!-- 核心安全四键 -->
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <button
+                id="btn-action-home"
+                type="button"
+                class="px-2.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700/80 text-xs font-medium text-stone-100 transition cursor-pointer text-center"
+              >
+                一键回零 (Home)
+              </button>
+              <button
+                id="btn-action-park"
+                type="button"
+                title="平滑折叠回停靠位，落座停稳后自动关闭全臂扭矩零功耗"
+                class="px-2.5 py-2 rounded-lg bg-sky-950/70 hover:bg-sky-900/80 border border-sky-800/70 text-xs font-medium text-sky-200 transition cursor-pointer text-center"
+              >
+                折叠停靠卸力
+              </button>
+              <button
+                id="btn-torque-on"
+                type="button"
+                class="px-2.5 py-2 rounded-lg bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-800/70 text-xs font-medium text-emerald-200 transition cursor-pointer text-center"
+              >
+                开启力矩 (ON)
+              </button>
+              <button
+                id="btn-torque-off"
+                type="button"
+                title="释放全臂力矩，便于手掰机械臂示教（注意手扶大臂防止下落）"
+                class="px-2.5 py-2 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700/80 text-xs font-medium text-amber-300 transition cursor-pointer text-center"
+              >
+                释放力矩 (OFF)
+              </button>
+            </div>
+
+            <!-- 醒目原地悬停急停按钮 (方案1 Freeze Hold 防掉臂) + 典型姿态预设 -->
+            <div class="grid grid-cols-12 gap-2 pt-0.5">
+              <button
+                id="btn-action-estop"
+                type="button"
+                title="触发方案1 Freeze Hold 原地柔顺锁位悬停：消除堵转电流同时稳托大臂绝不掉臂砸桌面！"
+                class="col-span-7 py-2.5 px-3 rounded-lg bg-red-600 hover:bg-red-500 active:bg-red-700 text-white font-semibold text-xs tracking-wide transition cursor-pointer shadow-sm"
+              >
+                紧急悬停刹停 (FREEZE E-STOP)
+              </button>
+              <button
+                id="btn-pose-ready"
+                type="button"
+                title="展开至工作观察位 [0°, 65°, -75°, -15°, 0°, 30°]"
+                class="col-span-5 py-2.5 px-2.5 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700/80 text-xs font-medium text-stone-200 transition cursor-pointer"
+              >
+                展开工作姿态
+              </button>
+            </div>
+
+            <!-- 全局速度倍率与点对点联动耗时 -->
+            <div class="grid grid-cols-2 gap-3 pt-1 border-t border-stone-800/80 text-xs">
+              <div>
+                <div class="flex justify-between text-[11px] mb-1">
+                  <span class="text-stone-400">全局速度倍率</span>
+                  <span id="speed-scale-label" class="font-mono text-amber-300">100%</span>
+                </div>
+                <input
+                  id="speed-scale-slider"
+                  type="range"
+                  min="10"
+                  max="200"
+                  step="5"
+                  value="100"
+                  class="w-full accent-amber-500 cursor-pointer"
+                />
+              </div>
+              <div>
+                <div class="flex justify-between text-[11px] mb-1">
+                  <span class="text-stone-400">预设动作耗时</span>
+                  <span id="move-duration-label" class="font-mono text-stone-200">700 ms</span>
+                </div>
+                <input
+                  id="move-duration-slider"
+                  type="range"
+                  min="150"
+                  max="2500"
+                  step="50"
+                  value="700"
+                  class="w-full accent-stone-400 cursor-pointer"
+                />
+              </div>
+            </div>
+          </section>
+
+          <!-- 2. 六轴精细滑块与实时遥测卡片列表 -->
+          <section aria-label="六轴关节控制" class="space-y-2.5">
+            <div class="flex items-center justify-between px-0.5">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-stone-400">
+                六轴关节控制与单轴遥测 (ID 1 ~ 6)
+              </h2>
+              <button
+                id="btn-sync-sliders-from-real"
+                type="button"
+                class="text-[11px] text-amber-400 hover:text-amber-300 cursor-pointer"
+              >
+                对齐真机当前角
+              </button>
+            </div>
+
+            <!-- 由 JS 动态渲染 J1~J6 卡片 -->
+            <div id="joints-cards-container" class="space-y-2.5"></div>
+          </section>
+
+          <!-- 3. 示教关键帧录制与轨迹自动回放器 -->
+          <section aria-label="示教轨迹录制与回放" class="rounded-xl bg-stone-900/90 border border-stone-800 p-3.5 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-stone-400">
+                数字孪生示教关键帧录制
+              </h2>
+              <span id="keyframe-count-badge" class="text-[11px] font-mono text-stone-400">0 帧</span>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              <button
+                id="btn-add-keyframe"
+                type="button"
+                class="flex-1 px-2.5 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700 text-xs font-medium text-stone-100 transition cursor-pointer"
+              >
+                + 记录当前姿态帧
+              </button>
+              <button
+                id="btn-play-keyframes"
+                type="button"
+                class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-semibold transition cursor-pointer"
+              >
+                回放轨迹
+              </button>
+              <button
+                id="btn-clear-keyframes"
+                type="button"
+                class="px-2.5 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 border border-stone-700 text-xs text-stone-400 hover:text-stone-200 transition cursor-pointer"
+              >
+                清空
+              </button>
+            </div>
+
+            <div
+              id="keyframes-list"
+              class="max-h-36 overflow-y-auto space-y-1 text-[11px] font-mono text-stone-300 pr-1"
+            >
+              <p class="text-stone-500 py-1">
+                提示：可切换到「跟随真机示教」模式手掰机械臂，点击「+ 记录当前姿态帧」采集动作序列并一键自动回放。
+              </p>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 模型运动学零位偏置与轴向微调弹窗 (默认隐藏) -->
+    <div
+      id="kinematics-modal"
+      class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div class="w-full max-w-lg rounded-xl bg-stone-900 border border-stone-700 shadow-2xl p-5 space-y-4">
+        <div class="flex items-center justify-between border-b border-stone-800 pb-3">
+          <div>
+            <h3 class="text-sm font-semibold text-stone-100">3D 模型运动学零位与旋转极性校准</h3>
+            <p class="text-xs text-stone-400 mt-0.5">
+              默认已匹配你的 SO-101 折叠收纳零位；若导入不同版本 URDF 可在此一键反转轴向或微调偏置角。
+            </p>
+          </div>
+          <button
+            id="btn-close-kinematics-modal"
+            type="button"
+            class="text-stone-400 hover:text-stone-100 text-sm px-2 py-1 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div id="kinematics-calib-rows" class="space-y-2 text-xs font-mono"></div>
+
+        <div class="flex items-center justify-between pt-2 border-t border-stone-800">
+          <button
+            id="btn-reset-kinematics-defaults"
+            type="button"
+            class="px-3 py-1.5 rounded-lg bg-stone-800 hover:bg-stone-700 text-xs text-stone-300 cursor-pointer"
+          >
+            恢复真机折叠零位默认
+          </button>
+          <button
+            id="btn-save-kinematics-modal"
+            type="button"
+            class="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-semibold cursor-pointer"
+          >
+            保存并生效
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

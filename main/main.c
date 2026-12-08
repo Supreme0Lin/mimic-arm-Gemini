@@ -22,6 +22,7 @@
 #include "sts_protocol.h"
 #include "sts3215_drv.h"
 #include "arm_6dof.h"
+#include "arm_web_server.h"
 #include "arm_cli.h"
 
 static const char *TAG = "app_main";
@@ -53,7 +54,7 @@ void app_main(void)
 {
     printf("\n");
     printf("===================================================================\n");
-    printf("  SO-101 6-DOF Robotic Arm Driver (Feetech STS3215 12V x 6)\n");
+    printf("  SO-101 6-DOF Robotic Arm Driver & 3D Digital Twin Backend\n");
     printf("  Target: ESP32-S3 | Framework: ESP-IDF v6.1 | Bus: UART1 (17/18)\n");
     printf("===================================================================\n");
 
@@ -109,5 +110,22 @@ void app_main(void)
     /* Step 7: 启动 UART0 交互式命令行控制台 */
     ESP_ERROR_CHECK(arm_cli_start_repl(&s_robot_arm));
 
-    ESP_LOGI(TAG, "系统启动完毕! 首次联调建议顺序: `scan` -> `status` -> 手掰摆零位执行 `calib zero` -> `joint 1 15 1000`");
+    /* Step 8: 异步启动 Wi-Fi (STA + SoftAP 兜底) 与 WebSocket 3D 数字孪生实时服务 */
+    const arm_web_server_config_t web_cfg = {
+        .default_sta_ssid       = BOARD_WIFI_STA_SSID,
+        .default_sta_pass       = BOARD_WIFI_STA_PASS,
+        .sta_max_retry          = BOARD_WIFI_STA_MAX_RETRY,
+        .ap_ssid                = BOARD_WIFI_AP_SSID,
+        .ap_pass                = BOARD_WIFI_AP_PASS,
+        .ap_channel             = BOARD_WIFI_AP_CHANNEL,
+        .ap_max_conn            = BOARD_WIFI_AP_MAX_CONN,
+        .http_port              = BOARD_WEB_SERVER_PORT,
+        .ws_broadcast_period_ms = BOARD_WS_BROADCAST_PERIOD_MS,
+    };
+    esp_err_t web_err = arm_web_server_start(&s_robot_arm, &web_cfg);
+    if (web_err != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi/WebSocket 服务未启动 (%s)，串口终端仍可正常独立控制机械臂", esp_err_to_name(web_err));
+    }
+
+    ESP_LOGI(TAG, "系统启动完毕! 输入 `wifi` 查看 3D 数字孪生连接地址，或 `wifi set <SSID> <密码>` 配网");
 }

@@ -1094,12 +1094,8 @@ esp_err_t arm_6dof_move_home(arm_6dof_t *arm, uint32_t duration_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* J1 ~ J5 归零位 0.0°，J6 夹爪保持当前目标开度不误松开手中物体 */
-    float home_angles[ARM_JOINT_COUNT] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    arm_mutex_lock(arm);
-    home_angles[ARM_JOINT_GRIPPER] = arm->state.joints[ARM_JOINT_GRIPPER].target_angle_deg;
-    arm_mutex_unlock(arm);
-
+    /* J1 ~ J6 (含末端夹爪) 全部平滑归回标定零位 0.0° (超出折叠缓冲垫的部分由安全限位自然钳位) */
+    const float home_angles[ARM_JOINT_COUNT] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     return arm_6dof_move_joints_sync(arm, home_angles, (duration_ms > 0U) ? duration_ms : 650U);
 }
 
