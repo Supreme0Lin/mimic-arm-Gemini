@@ -1,17 +1,21 @@
 /**
  * @file arm_web_server.c
- * @brief SO-101 六轴机械臂 Wi-Fi (STA+SoftAP) 与 WebSocket 3D 数字孪生实时服务器实现 (ESP-IDF v6.1)
+ * @brief SO-101 六轴机械臂 Wi-Fi (STA+SoftAP) 与 WebSocket 3D 数字孪生实时服务器实现 (ESP-IDF v6.1 零外部组件依赖版)
+ *
+ * 【ESP-IDF v6.1 兼容设计】
+ * ESP-IDF v6.0/v6.1 已将旧版 `json` (cJSON) 移出内置组件库。为确保工程 100% 离线零外部依赖直接编译且杜绝高频
+ * `malloc/free` 堆碎片，本模块内置了紧凑安全的纯 C11 JSON 字段解析器与固定栈缓冲区 JSON 序列化器。
  */
 
 #include "arm_web_server.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
-#include "cJSON.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -34,8 +38,9 @@ static const char *TAG = "arm_web";
 /* 最大同时接入的 WebSocket 浏览器客户端数量 */
 #define ARM_WS_MAX_CLIENTS          6U
 
-/* WebSocket 单帧接收缓冲区上限 (字节) */
+/* WebSocket 单帧接收/发送缓冲区上限 (字节) */
 #define ARM_WS_MAX_RX_LEN           1024U
+#define ARM_WS_TX_BUF_LEN           1024U
 
 /**
  * @brief 内部全局 Web 服务运行上下文结构体
@@ -69,12 +74,138 @@ typedef struct {
 static arm_web_ctx_t s_web = {0};
 
 /* ============================================================================
- * 1. WebSocket 客户端连接池管理辅助函数
+ * 1. 纯 C11 轻量安全 JSON 字段提取器（零堆分配、兼容任意空格换行顺序）
  * ============================================================================ */
 
 /**
- * @brief 将新接入的 WebSocket 客户端套接字加入活跃广播池
+ * @brief 在扁平 JSON 对象文本中定位 `"key" :` 后的值起始指针
  */
+static const char *json_locate_value(const char *json, const char *key)
+{
+    if (json == NULL || key == NULL) {
+        return NULL;
+    }
+    char pattern[48];
+    int pat_len = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    if (pat_len <= 0 || (size_t)pat_len >= sizeof(pattern)) {
+        return NULL;
+    }
+
+    const char *p = json;
+    while ((p = strstr(p, pattern)) != NULL) {
+        const char *after = p + pat_len;
+        while (*after != '\0' && isspace((unsigned char)*after)) {
+            after++;
+        }
+        if (*after == ':') {
+            after++;
+            while (*after != '\0' && isspace((unsigned char)*after)) {
+                after++;
+            }
+            return after;
+        }
+        p += pat_len;
+    }
+    return NULL;
+}
+
+/**
+ * @brief 提取 JSON 字符串字段，如 `"cmd": "set_joints"` -> `"set_joints"`
+ */
+static bool json_extract_string(const char *json, const char *key, char *out_buf, size_t out_size)
+{
+    if (out_buf == NULL || out_size == 0) {
+        return false;
+    }
+    const char *v = json_locate_value(json, key);
+    if (v == NULL || *v != '"') {
+        return false;
+    }
+    v++; /* 跳过左引号 */
+    size_t idx = 0;
+    while (*v != '\0' && *v != '"' && idx + 1U < out_size) {
+        if (*v == '\\' && *(v + 1) != '\0') {
+            v++;
+        }
+        out_buf[idx++] = *v++;
+    }
+    out_buf[idx] = '\0';
+    return (*v == '"');
+}
+
+/**
+ * @brief 提取 JSON 数值字段（支持整数、负数、小数）
+ */
+static bool json_extract_double(const char *json, const char *key, double *out_val)
+{
+    const char *v = json_locate_value(json, key);
+    if (v == NULL) {
+        return false;
+    }
+    char *endptr = NULL;
+    double parsed = strtod(v, &endptr);
+    if (endptr == v || !isfinite(parsed)) {
+        return false;
+    }
+    if (out_val != NULL) {
+        *out_val = parsed;
+    }
+    return true;
+}
+
+/**
+ * @brief 提取 JSON 布尔字段（兼容 `true`/`false` 或 `1`/`0`）
+ */
+static bool json_extract_bool(const char *json, const char *key, bool *out_val)
+{
+    const char *v = json_locate_value(json, key);
+    if (v == NULL || out_val == NULL) {
+        return false;
+    }
+    if (strncmp(v, "true", 4) == 0 || *v == '1') {
+        *out_val = true;
+        return true;
+    }
+    if (strncmp(v, "false", 5) == 0 || *v == '0') {
+        *out_val = false;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * @brief 提取 JSON 浮点数组字段，如 `"angles": [0, 60.5, -70, -10, 0, 20]`
+ */
+static size_t json_extract_float_array(const char *json, const char *key, float *out_arr, size_t max_items)
+{
+    const char *v = json_locate_value(json, key);
+    if (v == NULL || *v != '[' || out_arr == NULL || max_items == 0) {
+        return 0;
+    }
+    v++; /* 跳过 '[' */
+    size_t count = 0;
+    while (*v != '\0' && *v != ']' && count < max_items) {
+        while (*v != '\0' && (isspace((unsigned char)*v) || *v == ',')) {
+            v++;
+        }
+        if (*v == ']' || *v == '\0') {
+            break;
+        }
+        char *endptr = NULL;
+        float val = strtof(v, &endptr);
+        if (endptr == v) {
+            break;
+        }
+        out_arr[count++] = isfinite(val) ? val : 0.0f;
+        v = endptr;
+    }
+    return count;
+}
+
+/* ============================================================================
+ * 2. WebSocket 客户端连接池管理辅助函数
+ * ============================================================================ */
+
 static void ws_client_add(int fd)
 {
     if (fd < 0 || s_web.lock == NULL) {
@@ -97,9 +228,6 @@ static void ws_client_add(int fd)
     xSemaphoreGive(s_web.lock);
 }
 
-/**
- * @brief 从活跃广播池移除已断开的客户端套接字
- */
 static void ws_client_remove(int fd)
 {
     if (fd < 0 || s_web.lock == NULL) {
@@ -115,9 +243,6 @@ static void ws_client_remove(int fd)
     xSemaphoreGive(s_web.lock);
 }
 
-/**
- * @brief 统计当前活跃的 WebSocket 客户端数量并拷贝 fd 快照
- */
 static size_t ws_client_snapshot(int out_fds[ARM_WS_MAX_CLIENTS])
 {
     size_t cnt = 0;
@@ -137,9 +262,6 @@ static size_t ws_client_snapshot(int out_fds[ARM_WS_MAX_CLIENTS])
     return cnt;
 }
 
-/**
- * @brief 向指定 WebSocket 客户端异步发送一段 JSON 文本帧
- */
 static esp_err_t ws_send_text_async(int fd, const char *json_str)
 {
     if (s_web.httpd == NULL || fd < 0 || json_str == NULL) {
@@ -164,94 +286,93 @@ static esp_err_t ws_send_text_async(int fd, const char *json_str)
 }
 
 /* ============================================================================
- * 2. JSON 协议序列化（`config` 配置同步帧 & `state` 10Hz 实时遥测帧）
+ * 3. 零堆分配 JSON 协议序列化（`config` 配置同步帧 & `state` 10Hz 实时遥测帧）
  * ============================================================================ */
-
-/**
- * @brief 保留两位小数的紧凑浮点四舍五入辅助函数，减小 JSON 体积并提高可读性
- */
-static double round_2dec(float v)
-{
-    return floor((double)v * 100.0 + 0.5) / 100.0;
-}
 
 /**
  * @brief 构建固件安全限位与关节配置 JSON 字符串 (`{"type":"config", ...}`)
  */
-static char *build_config_json(arm_6dof_t *arm)
+static int format_config_json(const arm_6dof_t *arm, char *buf, size_t buf_size)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return NULL;
+    int pos = snprintf(buf, buf_size, "{\"type\":\"config\",\"speed_scale\":%u,\"joints\":[",
+                       arm->speed_scale_percent);
+    if (pos < 0 || (size_t)pos >= buf_size) {
+        return -1;
     }
 
-    cJSON_AddStringToObject(root, "type", "config");
-    cJSON_AddNumberToObject(root, "speed_scale", arm->speed_scale_percent);
-
-    cJSON *joints_arr = cJSON_AddArrayToObject(root, "joints");
     for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
         const arm_joint_config_t *jc = &arm->joints_cfg[i];
-        cJSON *jobj = cJSON_CreateObject();
-        cJSON_AddNumberToObject(jobj, "id", jc->servo_id);
-        cJSON_AddStringToObject(jobj, "name", jc->name ? jc->name : "Joint");
-        cJSON_AddNumberToObject(jobj, "min", round_2dec(jc->min_angle_deg));
-        cJSON_AddNumberToObject(jobj, "max", round_2dec(jc->max_angle_deg));
-        cJSON_AddItemToArray(joints_arr, jobj);
+        int n = snprintf(buf + pos, buf_size - (size_t)pos,
+                         "%s{\"id\":%u,\"name\":\"%s\",\"min\":%.1f,\"max\":%.1f}",
+                         (i > 0) ? "," : "",
+                         jc->servo_id,
+                         jc->name ? jc->name : "Joint",
+                         jc->min_angle_deg,
+                         jc->max_angle_deg);
+        if (n < 0 || (size_t)(pos + n) >= buf_size) {
+            return -1;
+        }
+        pos += n;
     }
 
-    cJSON *park_arr = cJSON_AddArrayToObject(root, "park_pose");
-    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
-        cJSON_AddItemToArray(park_arr, cJSON_CreateNumber(round_2dec(arm->park_pose_deg[i])));
+    int tail = snprintf(buf + pos, buf_size - (size_t)pos,
+                        "],\"park_pose\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]}",
+                        arm->park_pose_deg[0], arm->park_pose_deg[1], arm->park_pose_deg[2],
+                        arm->park_pose_deg[3], arm->park_pose_deg[4], arm->park_pose_deg[5]);
+    if (tail < 0 || (size_t)(pos + tail) >= buf_size) {
+        return -1;
     }
-
-    char *str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return str;
+    return pos + tail;
 }
 
 /**
  * @brief 构建六轴实时遥测快照 JSON 字符串 (`{"type":"state", ...}`)
- *
- * 同时兼容精简协议 (`"angles": [...]`) 与增强数字孪生仪表盘字段 (`targets`, `currents_ma`, `loads_pct`, `temps_c`, `voltage_v`, `estop`, `torque`)。
  */
-static char *build_state_json(const arm_state_snapshot_t *snap, uint16_t speed_scale)
+static int format_state_json(const arm_state_snapshot_t *s, uint16_t speed_scale, char *buf, size_t buf_size)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return NULL;
+    const arm_joint_state_t *j = s->joints;
+    int n = snprintf(
+        buf,
+        buf_size,
+        "{\"type\":\"state\","
+        "\"torque\":%s,"
+        "\"estop\":%s,"
+        "\"online\":%u,"
+        "\"voltage_v\":%.2f,"
+        "\"peak_temp_c\":%u,"
+        "\"stall_count\":%lu,"
+        "\"speed_scale\":%u,"
+        "\"angles\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],"
+        "\"targets\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],"
+        "\"currents_ma\":[%ld,%ld,%ld,%ld,%ld,%ld],"
+        "\"loads_pct\":[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f],"
+        "\"temps_c\":[%u,%u,%u,%u,%u,%u]}",
+        s->torque_enabled ? "true" : "false",
+        s->estop_latched ? "true" : "false",
+        s->online_servo_count,
+        s->avg_bus_voltage_mv / 1000.0f,
+        s->peak_temperature_c,
+        (unsigned long)s->stall_event_count,
+        speed_scale,
+        j[0].current_angle_deg, j[1].current_angle_deg, j[2].current_angle_deg,
+        j[3].current_angle_deg, j[4].current_angle_deg, j[5].current_angle_deg,
+        j[0].target_angle_deg,  j[1].target_angle_deg,  j[2].target_angle_deg,
+        j[3].target_angle_deg,  j[4].target_angle_deg,  j[5].target_angle_deg,
+        (long)j[0].telemetry.current_ma, (long)j[1].telemetry.current_ma, (long)j[2].telemetry.current_ma,
+        (long)j[3].telemetry.current_ma, (long)j[4].telemetry.current_ma, (long)j[5].telemetry.current_ma,
+        j[0].telemetry.load_permille / 10.0f, j[1].telemetry.load_permille / 10.0f, j[2].telemetry.load_permille / 10.0f,
+        j[3].telemetry.load_permille / 10.0f, j[4].telemetry.load_permille / 10.0f, j[5].telemetry.load_permille / 10.0f,
+        j[0].telemetry.temperature_c, j[1].telemetry.temperature_c, j[2].telemetry.temperature_c,
+        j[3].telemetry.temperature_c, j[4].telemetry.temperature_c, j[5].telemetry.temperature_c);
+
+    if (n < 0 || (size_t)n >= buf_size) {
+        return -1;
     }
-
-    cJSON_AddStringToObject(root, "type", "state");
-    cJSON_AddBoolToObject(root, "torque", snap->torque_enabled);
-    cJSON_AddBoolToObject(root, "estop", snap->estop_latched);
-    cJSON_AddNumberToObject(root, "online", snap->online_servo_count);
-    cJSON_AddNumberToObject(root, "voltage_v", round_2dec(snap->avg_bus_voltage_mv / 1000.0f));
-    cJSON_AddNumberToObject(root, "peak_temp_c", snap->peak_temperature_c);
-    cJSON_AddNumberToObject(root, "stall_count", snap->stall_event_count);
-    cJSON_AddNumberToObject(root, "speed_scale", speed_scale);
-
-    cJSON *angles_arr   = cJSON_AddArrayToObject(root, "angles");
-    cJSON *targets_arr  = cJSON_AddArrayToObject(root, "targets");
-    cJSON *currents_arr = cJSON_AddArrayToObject(root, "currents_ma");
-    cJSON *loads_arr    = cJSON_AddArrayToObject(root, "loads_pct");
-    cJSON *temps_arr    = cJSON_AddArrayToObject(root, "temps_c");
-
-    for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
-        const arm_joint_state_t *jst = &snap->joints[i];
-        cJSON_AddItemToArray(angles_arr,   cJSON_CreateNumber(round_2dec(jst->current_angle_deg)));
-        cJSON_AddItemToArray(targets_arr,  cJSON_CreateNumber(round_2dec(jst->target_angle_deg)));
-        cJSON_AddItemToArray(currents_arr, cJSON_CreateNumber(jst->telemetry.current_ma));
-        cJSON_AddItemToArray(loads_arr,    cJSON_CreateNumber(round_2dec(jst->telemetry.load_permille / 10.0f)));
-        cJSON_AddItemToArray(temps_arr,    cJSON_CreateNumber(jst->telemetry.temperature_c));
-    }
-
-    char *str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return str;
+    return n;
 }
 
 /* ============================================================================
- * 3. 异步安全停靠工作线程（避免 `park` 等待落座阻塞 HTTP/WebSocket 主循环）
+ * 4. 异步安全停靠工作线程（避免 `park` 等待落座阻塞 HTTP/WebSocket 主循环）
  * ============================================================================ */
 
 static void park_worker_task(void *arg)
@@ -276,90 +397,70 @@ static void trigger_async_park(uint32_t duration_ms)
 }
 
 /* ============================================================================
- * 4. 前端上行 WebSocket JSON 控制指令分发器
+ * 5. 前端上行 WebSocket JSON 控制指令分发器
  * ============================================================================ */
 
-/**
- * @brief 解析并执行来自浏览器 3D 数字孪生前端的一条 JSON 控制消息
- */
 static void handle_ws_command_json(int client_fd, const char *payload_str)
 {
-    cJSON *root = cJSON_Parse(payload_str);
-    if (root == NULL) {
+    char cmd[32] = {0};
+    if (!json_extract_string(payload_str, "cmd", cmd, sizeof(cmd))) {
         return;
     }
-
-    const cJSON *cmd_item = cJSON_GetObjectItemCaseSensitive(root, "cmd");
-    if (!cJSON_IsString(cmd_item) || cmd_item->valuestring == NULL) {
-        cJSON_Delete(root);
-        return;
-    }
-    const char *cmd = cmd_item->valuestring;
 
     /* 1. 六轴同步角度控制: {"cmd":"set_joints", "angles":[j1..j6], "duration_ms":120, "speed":1000} */
     if (strcmp(cmd, "set_joints") == 0) {
-        const cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "angles");
-        if (cJSON_IsArray(arr) && cJSON_GetArraySize(arr) >= ARM_JOINT_COUNT) {
-            float targets[ARM_JOINT_COUNT];
-            for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
-                const cJSON *v = cJSON_GetArrayItem(arr, (int)i);
-                targets[i] = cJSON_IsNumber(v) ? (float)v->valuedouble : 0.0f;
-            }
-
-            uint32_t duration_ms = 120U; /* 默认 120ms，适合前端 40ms 节流滑块连续丝滑跟随 */
-            const cJSON *dur_item = cJSON_GetObjectItemCaseSensitive(root, "duration_ms");
-            const cJSON *spd_item = cJSON_GetObjectItemCaseSensitive(root, "speed");
-            if (cJSON_IsNumber(dur_item) && dur_item->valuedouble >= 40.0) {
-                duration_ms = (uint32_t)dur_item->valuedouble;
-            } else if (cJSON_IsNumber(spd_item) && spd_item->valuedouble > 0.0) {
-                /* 兼容简版协议 `"speed": 1000` (steps/s 映射到合理联动时间窗口 80~1500ms) */
-                double spd = spd_item->valuedouble;
-                uint32_t mapped = (uint32_t)(180000.0 / (spd < 100.0 ? 100.0 : spd));
+        float targets[ARM_JOINT_COUNT] = {0};
+        if (json_extract_float_array(payload_str, "angles", targets, ARM_JOINT_COUNT) == ARM_JOINT_COUNT) {
+            uint32_t duration_ms = 120U;
+            double dur_val = 0.0;
+            double spd_val = 0.0;
+            if (json_extract_double(payload_str, "duration_ms", &dur_val) && dur_val >= 40.0) {
+                duration_ms = (uint32_t)dur_val;
+            } else if (json_extract_double(payload_str, "speed", &spd_val) && spd_val > 0.0) {
+                uint32_t mapped = (uint32_t)(180000.0 / (spd_val < 100.0 ? 100.0 : spd_val));
                 if (mapped < 80U)   mapped = 80U;
                 if (mapped > 1500U) mapped = 1500U;
                 duration_ms = mapped;
             }
-
             arm_6dof_move_joints_sync(s_web.arm, targets, duration_ms);
         }
     }
     /* 2. 单轴精细点动: {"cmd":"set_joint", "joint":1..6, "angle":30.0, "duration_ms":300} */
     else if (strcmp(cmd, "set_joint") == 0) {
-        const cJSON *j_item = cJSON_GetObjectItemCaseSensitive(root, "joint");
-        const cJSON *a_item = cJSON_GetObjectItemCaseSensitive(root, "angle");
-        const cJSON *d_item = cJSON_GetObjectItemCaseSensitive(root, "duration_ms");
-        if (cJSON_IsNumber(j_item) && cJSON_IsNumber(a_item)) {
-            int j_num = j_item->valueint;
-            uint32_t dur = (cJSON_IsNumber(d_item) && d_item->valuedouble >= 40.0)
-                               ? (uint32_t)d_item->valuedouble
-                               : 300U;
+        double j_val = 0.0, a_val = 0.0, d_val = 300.0;
+        if (json_extract_double(payload_str, "joint", &j_val) &&
+            json_extract_double(payload_str, "angle", &a_val)) {
+            int j_num = (int)j_val;
+            json_extract_double(payload_str, "duration_ms", &d_val);
+            uint32_t dur = (d_val >= 40.0) ? (uint32_t)d_val : 300U;
             if (j_num >= 1 && j_num <= (int)ARM_JOINT_COUNT) {
                 arm_6dof_move_single_joint(s_web.arm,
                                            (arm_joint_index_t)(j_num - 1),
-                                           (float)a_item->valuedouble,
+                                           (float)a_val,
                                            dur);
             }
         }
     }
     /* 3. 末端夹爪开度百分比与柔性力控: {"cmd":"grip", "percent":50, "torque":500, "duration_ms":280} */
     else if (strcmp(cmd, "grip") == 0) {
-        const cJSON *p_item = cJSON_GetObjectItemCaseSensitive(root, "percent");
-        const cJSON *t_item = cJSON_GetObjectItemCaseSensitive(root, "torque");
-        const cJSON *d_item = cJSON_GetObjectItemCaseSensitive(root, "duration_ms");
-        if (cJSON_IsNumber(p_item)) {
-            uint16_t tq  = cJSON_IsNumber(t_item) ? (uint16_t)t_item->valueint : 0U;
-            uint32_t dur = cJSON_IsNumber(d_item) ? (uint32_t)d_item->valueint : 280U;
-            arm_6dof_set_gripper(s_web.arm, (float)p_item->valuedouble, tq, dur);
+        double pct_val = 0.0, tq_val = 0.0, dur_val = 280.0;
+        if (json_extract_double(payload_str, "percent", &pct_val)) {
+            json_extract_double(payload_str, "torque", &tq_val);
+            json_extract_double(payload_str, "duration_ms", &dur_val);
+            arm_6dof_set_gripper(s_web.arm,
+                                 (float)pct_val,
+                                 (tq_val > 0.0) ? (uint16_t)tq_val : 0U,
+                                 (dur_val >= 40.0) ? (uint32_t)dur_val : 280U);
         }
     }
     /* 4. 全臂或单轴扭矩开关: {"cmd":"torque", "enable":true, "joint":1..6(可选)} */
     else if (strcmp(cmd, "torque") == 0) {
-        const cJSON *en_item = cJSON_GetObjectItemCaseSensitive(root, "enable");
-        const cJSON *j_item  = cJSON_GetObjectItemCaseSensitive(root, "joint");
-        if (cJSON_IsBool(en_item)) {
-            bool en = cJSON_IsTrue(en_item);
-            if (cJSON_IsNumber(j_item) && j_item->valueint >= 1 && j_item->valueint <= 6) {
-                arm_6dof_set_joint_torque(s_web.arm, (arm_joint_index_t)(j_item->valueint - 1), en);
+        bool en = false;
+        if (json_extract_bool(payload_str, "enable", &en)) {
+            double j_val = 0.0;
+            if (json_extract_double(payload_str, "joint", &j_val) &&
+                (int)j_val >= 1 && (int)j_val <= 6) {
+                arm_6dof_set_joint_torque(s_web.arm, (arm_joint_index_t)((int)j_val - 1), en);
             } else {
                 arm_6dof_set_torque_all(s_web.arm, en);
             }
@@ -367,20 +468,19 @@ static void handle_ws_command_json(int client_fd, const char *payload_str)
     }
     /* 5. 全局速度倍率调整: {"cmd":"set_speed", "scale":100} */
     else if (strcmp(cmd, "set_speed") == 0) {
-        const cJSON *sc_item = cJSON_GetObjectItemCaseSensitive(root, "scale");
-        if (cJSON_IsNumber(sc_item)) {
-            arm_6dof_set_speed_scale(s_web.arm, (uint16_t)sc_item->valueint);
+        double sc_val = 100.0;
+        if (json_extract_double(payload_str, "scale", &sc_val)) {
+            arm_6dof_set_speed_scale(s_web.arm, (uint16_t)sc_val);
         }
     }
     /* 6. 安全与快捷动作: {"cmd":"action", "name":"home"|"park"|"estop"|"freeze"|"clear_estop", "duration_ms":800} */
     else if (strcmp(cmd, "action") == 0) {
-        const cJSON *name_item = cJSON_GetObjectItemCaseSensitive(root, "name");
-        const cJSON *dur_item  = cJSON_GetObjectItemCaseSensitive(root, "duration_ms");
-        uint32_t dur = (cJSON_IsNumber(dur_item) && dur_item->valuedouble >= 100.0)
-                           ? (uint32_t)dur_item->valuedouble
-                           : 0U;
-        if (cJSON_IsString(name_item) && name_item->valuestring != NULL) {
-            const char *act = name_item->valuestring;
+        char act[24] = {0};
+        double dur_val = 0.0;
+        json_extract_double(payload_str, "duration_ms", &dur_val);
+        uint32_t dur = (dur_val >= 100.0) ? (uint32_t)dur_val : 0U;
+
+        if (json_extract_string(payload_str, "name", act, sizeof(act))) {
             if (strcmp(act, "home") == 0) {
                 arm_6dof_move_home(s_web.arm, dur ? dur : 700U);
             } else if (strcmp(act, "park") == 0) {
@@ -396,31 +496,25 @@ static void handle_ws_command_json(int client_fd, const char *payload_str)
     }
     /* 7. 请求重新同步配置限位: {"cmd":"get_config"} */
     else if (strcmp(cmd, "get_config") == 0) {
-        char *cfg_json = build_config_json(s_web.arm);
-        if (cfg_json != NULL) {
-            ws_send_text_async(client_fd, cfg_json);
-            free(cfg_json);
+        char cfg_buf[ARM_WS_TX_BUF_LEN];
+        if (format_config_json(s_web.arm, cfg_buf, sizeof(cfg_buf)) > 0) {
+            ws_send_text_async(client_fd, cfg_buf);
         }
     }
     /* 8. RTT 网络延迟心跳测量: {"cmd":"ping", "ts":1733550000123} */
     else if (strcmp(cmd, "ping") == 0) {
-        const cJSON *ts_item = cJSON_GetObjectItemCaseSensitive(root, "ts");
-        double ts_val = cJSON_IsNumber(ts_item) ? ts_item->valuedouble : 0.0;
+        double ts_val = 0.0;
+        json_extract_double(payload_str, "ts", &ts_val);
         char pong_buf[96];
         snprintf(pong_buf, sizeof(pong_buf), "{\"type\":\"pong\",\"ts\":%.0f}", ts_val);
         ws_send_text_async(client_fd, pong_buf);
     }
-
-    cJSON_Delete(root);
 }
 
 /* ============================================================================
- * 5. HTTP 与 WebSocket 路由回调 + 10Hz 状态广播任务
+ * 6. HTTP 与 WebSocket 路由回调 + 10Hz 状态广播任务
  * ============================================================================ */
 
-/**
- * @brief `/ws` WebSocket 端点处理函数：完成握手注册、首次 `config` 推送与双向帧收发
- */
 static esp_err_t ws_uri_handler(httpd_req_t *req)
 {
     int sockfd = httpd_req_to_sockfd(req);
@@ -428,10 +522,9 @@ static esp_err_t ws_uri_handler(httpd_req_t *req)
     /* HTTP GET 阶段为 WebSocket 握手请求：登记客户端并立即下发一次安全限位配置帧 */
     if (req->method == HTTP_GET) {
         ws_client_add(sockfd);
-        char *cfg_json = build_config_json(s_web.arm);
-        if (cfg_json != NULL) {
-            ws_send_text_async(sockfd, cfg_json);
-            free(cfg_json);
+        char cfg_buf[ARM_WS_TX_BUF_LEN];
+        if (format_config_json(s_web.arm, cfg_buf, sizeof(cfg_buf)) > 0) {
+            ws_send_text_async(sockfd, cfg_buf);
         }
         return ESP_OK;
     }
@@ -440,7 +533,6 @@ static esp_err_t ws_uri_handler(httpd_req_t *req)
     memset(&ws_pkt, 0, sizeof(ws_pkt));
     ws_pkt.type = HTTPD_WS_TYPE_TEXT;
 
-    /* 先探测本帧负载字节长度 */
     esp_err_t err = httpd_ws_recv_frame(req, &ws_pkt, 0);
     if (err != ESP_OK) {
         return err;
@@ -472,9 +564,6 @@ static esp_err_t ws_uri_handler(httpd_req_t *req)
     return err;
 }
 
-/**
- * @brief `GET /status` 跨域 HTTP JSON 健康检查接口（方便浏览器输入 IP 直接确认连通性）
- */
 static esp_err_t http_status_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json; charset=utf-8");
@@ -483,20 +572,16 @@ static esp_err_t http_status_handler(httpd_req_t *req)
     arm_state_snapshot_t snap;
     arm_6dof_get_cached_state(s_web.arm, &snap);
 
-    char *json = build_state_json(&snap, s_web.arm->speed_scale_percent);
-    if (json == NULL) {
+    char tx_buf[ARM_WS_TX_BUF_LEN];
+    if (format_state_json(&snap, s_web.arm->speed_scale_percent, tx_buf, sizeof(tx_buf)) < 0) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
     }
 
-    httpd_resp_sendstr(req, json);
-    free(json);
+    httpd_resp_sendstr(req, tx_buf);
     return ESP_OK;
 }
 
-/**
- * @brief Socket 断开清理钩子：确保客户端关闭标签页时立即释放广播槽位
- */
 static void httpd_close_fd_hook(httpd_handle_t hd, int sockfd)
 {
     (void)hd;
@@ -504,9 +589,6 @@ static void httpd_close_fd_hook(httpd_handle_t hd, int sockfd)
     close(sockfd);
 }
 
-/**
- * @brief 启动 HTTP + WebSocket 服务器实例
- */
 static esp_err_t start_httpd_instance(void)
 {
     if (s_web.httpd != NULL) {
@@ -545,15 +627,13 @@ static esp_err_t start_httpd_instance(void)
     return ESP_OK;
 }
 
-/**
- * @brief 10Hz 后台状态广播 FreeRTOS 任务（仅在有客户端在线时序列化并发送，空闲时零 CPU 消耗）
- */
 static void ws_broadcast_task_entry(void *arg)
 {
     (void)arg;
     const uint32_t period_ms = (s_web.cfg.ws_broadcast_period_ms >= 30U)
                                    ? s_web.cfg.ws_broadcast_period_ms
                                    : 100U;
+    char tx_buf[ARM_WS_TX_BUF_LEN];
 
     while (1) {
         int active_fds[ARM_WS_MAX_CLIENTS];
@@ -561,13 +641,10 @@ static void ws_broadcast_task_entry(void *arg)
 
         if (client_cnt > 0 && s_web.arm != NULL) {
             arm_state_snapshot_t snap;
-            if (arm_6dof_get_cached_state(s_web.arm, &snap) == ESP_OK) {
-                char *json = build_state_json(&snap, s_web.arm->speed_scale_percent);
-                if (json != NULL) {
-                    for (size_t i = 0; i < client_cnt; ++i) {
-                        ws_send_text_async(active_fds[i], json);
-                    }
-                    free(json);
+            if (arm_6dof_get_cached_state(s_web.arm, &snap) == ESP_OK &&
+                format_state_json(&snap, s_web.arm->speed_scale_percent, tx_buf, sizeof(tx_buf)) > 0) {
+                for (size_t i = 0; i < client_cnt; ++i) {
+                    ws_send_text_async(active_fds[i], tx_buf);
                 }
             }
         }
@@ -577,7 +654,7 @@ static void ws_broadcast_task_entry(void *arg)
 }
 
 /* ============================================================================
- * 6. Wi-Fi NVS 动态凭证加载与 STA / SoftAP 自动回退状态机
+ * 7. Wi-Fi NVS 动态凭证加载与 STA / SoftAP 自动回退状态机
  * ============================================================================ */
 
 static void load_wifi_credentials_from_nvs(void)
@@ -620,9 +697,6 @@ static void print_ws_ready_banner(const char *mode_label, const char *ssid)
     }
 }
 
-/**
- * @brief 启动 SoftAP 自建热点兜底模式 (`192.168.4.1`)
- */
 static esp_err_t start_softap_fallback(void)
 {
     wifi_config_t ap_cfg;
@@ -645,7 +719,6 @@ static esp_err_t start_softap_fallback(void)
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
     esp_err_t err = esp_wifi_start();
     if (err == ESP_OK) {
-        /* 关闭 Wi-Fi 省电休眠，确保 WebSocket 实时控制毫秒级低延迟不丢包 */
         esp_wifi_set_ps(WIFI_PS_NONE);
 
         esp_netif_ip_info_t ip_info;
@@ -661,9 +734,6 @@ static esp_err_t start_softap_fallback(void)
     return err;
 }
 
-/**
- * @brief 发起路由器 STA 异步连接
- */
 static esp_err_t start_sta_connection(void)
 {
     wifi_config_t sta_cfg;
@@ -688,9 +758,6 @@ static esp_err_t start_sta_connection(void)
     return err;
 }
 
-/**
- * @brief ESP-IDF Wi-Fi 与 IP 事件异步回调（自动重连 & 超时回退 SoftAP）
- */
 static void wifi_event_handler(void *arg,
                                esp_event_base_t event_base,
                                int32_t event_id,
@@ -728,7 +795,7 @@ static void wifi_event_handler(void *arg,
 }
 
 /* ============================================================================
- * 7. 公开生命周期与动态配网 API 实现
+ * 8. 公开生命周期与动态配网 API 实现
  * ============================================================================ */
 
 esp_err_t arm_web_server_start(arm_6dof_t *arm, const arm_web_server_config_t *cfg)
@@ -765,10 +832,8 @@ esp_err_t arm_web_server_start(arm_6dof_t *arm, const arm_web_server_config_t *c
             sizeof(s_web.ap_pass) - 1U);
     strncpy(s_web.ip_str, "0.0.0.0", sizeof(s_web.ip_str) - 1U);
 
-    /* 优先读取 NVS 中通过 `wifi set` 动态保存的路由器配置 */
     load_wifi_credentials_from_nvs();
 
-    /* 初始化底层 TCP/IP 协议栈与事件循环 (允许已被其他模块初始化过) */
     esp_err_t err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         return err;
@@ -796,7 +861,6 @@ esp_err_t arm_web_server_start(arm_6dof_t *arm, const arm_web_server_config_t *c
                                                         NULL,
                                                         NULL));
 
-    /* 若已配置路由器 SSID 则异步连路由器，否则直接秒开 SoftAP 热点 */
     if (strlen(s_web.sta_ssid) > 0) {
         start_sta_connection();
     } else {
@@ -805,7 +869,6 @@ esp_err_t arm_web_server_start(arm_6dof_t *arm, const arm_web_server_config_t *c
         start_softap_fallback();
     }
 
-    /* 启动 HTTP + WebSocket 服务及 10Hz 遥测推送任务 */
     err = start_httpd_instance();
     if (err != ESP_OK) {
         return err;
