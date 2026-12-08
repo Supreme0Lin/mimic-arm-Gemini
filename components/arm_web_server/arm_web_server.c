@@ -306,7 +306,7 @@ static int format_config_json(const arm_6dof_t *arm, char *buf, size_t buf_size)
                          "%s{\"id\":%u,\"name\":\"%s\",\"min\":%.1f,\"max\":%.1f}",
                          (i > 0) ? "," : "",
                          jc->servo_id,
-                         jc->name ? jc->name : "Joint",
+                         (jc->name[0] != '\0') ? jc->name : "Joint",
                          jc->min_angle_deg,
                          jc->max_angle_deg);
         if (n < 0 || (size_t)(pos + n) >= buf_size) {
