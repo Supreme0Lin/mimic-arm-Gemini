@@ -86,9 +86,33 @@ esp_err_t arm_web_server_set_sta_credentials(const char *ssid, const char *passw
 esp_err_t arm_web_server_switch_to_ap(void);
 
 /**
+ * @brief 单条 2.4GHz Wi-Fi 扫描结果信息结构体（供串口 `wifi scan` 命令格式化输出）
+ */
+typedef struct {
+    char    ssid[33];           /*!< 路由器 Wi-Fi 名称 */
+    int8_t  rssi;               /*!< 信号接收强度 (dBm，例如 -45 极强，-85 较弱) */
+    uint8_t channel;            /*!< 2.4GHz 信道号 (1 ~ 13) */
+    char    auth_str[16];       /*!< 加密方式简述 (如 "WPA2-PSK" / "WPA2/WPA3" / "OPEN") */
+} arm_wifi_scan_item_t;
+
+/**
  * @brief 清除 NVS 中保存的动态 Wi-Fi 凭证
  */
 esp_err_t arm_web_server_clear_saved_wifi(void);
+
+/**
+ * @brief 扫描周边可用的 2.4GHz Wi-Fi 热点列表（按信号强度从强到弱返回）
+ *
+ * @note 若当前处于纯 SoftAP 模式，会自动临时开启 AP+STA 共存接口完成扫描（不会踢掉当前连在热点上的设备）。
+ *
+ * @param[out] out_items    扫描结果输出数组
+ * @param[in]  max_items    输出数组容量上限（推荐 16 ~ 24）
+ * @param[out] out_count    实际扫描到的可用热点数量
+ * @return ESP_OK 或扫描错误码
+ */
+esp_err_t arm_web_server_scan_ap_list(arm_wifi_scan_item_t *out_items,
+                                      size_t max_items,
+                                      size_t *out_count);
 
 #ifdef __cplusplus
 }

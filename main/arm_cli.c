@@ -782,10 +782,47 @@ static int cmd_wifi(int argc, char **argv)
         }
         printf(" 在线浏览器 : %lu 个客户端\n", (unsigned long)st.ws_client_count);
         printf("----------------------------------------------------------------------------\n");
+        printf(" 扫描周边   : wifi scan                     (扫描当前环境可用的 2.4GHz Wi-Fi 列表)\n");
         printf(" 配网指令   : wifi set <路由器SSID> <密码>  (自动存入 NVS 并立即联网)\n");
         printf(" 热点直连   : wifi ap                       (切换为 SO101-Arm-AP 热点 192.168.4.1)\n");
         printf(" 清除配网   : wifi clear                    (擦除 NVS 保存的 Wi-Fi 密码)\n");
         printf("============================================================================\n\n");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "scan") == 0) {
+        printf("正在扫描周边可用的 2.4GHz Wi-Fi 网络 (约需 1.5 秒，注意 ESP32-S3 仅支持 2.4GHz 频段)...\n");
+        arm_wifi_scan_item_t list[20];
+        size_t found = 0;
+        esp_err_t err = arm_web_server_scan_ap_list(list, sizeof(list) / sizeof(list[0]), &found);
+        if (err != ESP_OK) {
+            printf("Wi-Fi 扫描失败: %s\n", esp_err_to_name(err));
+            return 1;
+        }
+        if (found == 0) {
+            printf("未扫描到任何 2.4GHz Wi-Fi 信号! 请确认路由器或手机热点已开启 2.4GHz 频段（手机开热点建议勾选“最大兼容性/2.4GHz”）。\n");
+            return 0;
+        }
+
+        printf("\n==================== 扫描到 %u 个可用 2.4GHz Wi-Fi (按信号由强到弱) ====================\n",
+               (unsigned)found);
+        printf(" 序号 | %-32s | 信号强度 (RSSI) | 信道 | 加密方式\n", "Wi-Fi 名称 (SSID)");
+        printf("---------------------------------------------------------------------------------------\n");
+        for (size_t i = 0; i < found; ++i) {
+            const char *bars = (list[i].rssi >= -55) ? "▂▄▆█ 极好"
+                             : (list[i].rssi >= -68) ? "▂▄▆_ 良好"
+                             : (list[i].rssi >= -78) ? "▂▄__ 一般"
+                                                     : "▂___ 较弱";
+            printf("  %2u  | %-32s | %4d dBm (%s) |  %2u  | %s\n",
+                   (unsigned)(i + 1),
+                   list[i].ssid,
+                   (int)list[i].rssi,
+                   bars,
+                   list[i].channel,
+                   list[i].auth_str);
+        }
+        printf("=======================================================================================\n");
+        printf("提示: 直接输入 `wifi set <上方SSID> <密码>` 即可连接（若 SSID 含空格请用英文双引号括起来）!\n\n");
         return 0;
     }
 
@@ -817,7 +854,7 @@ static int cmd_wifi(int argc, char **argv)
         return 0;
     }
 
-    printf("未知 wifi 子命令，输入 `wifi` 查看当前 IP 与配网用法\n");
+    printf("未知 wifi 子命令，支持: `wifi` / `wifi scan` / `wifi set <ssid> <pass>` / `wifi ap` / `wifi clear`\n");
     return 1;
 }
 
@@ -849,8 +886,8 @@ esp_err_t arm_cli_start_repl(arm_6dof_t *arm)
         },
         {
             .command = "wifi",
-            .help    = "查看 3D 数字孪生 WebSocket 地址，或使用 `wifi set <ssid> <pass>` 免重烧配网",
-            .hint    = "[status|set <ssid> <pass>|ap|clear]",
+            .help    = "扫描周边 2.4G Wi-Fi (`wifi scan`)、查看 WebSocket 地址或免重烧配网 (`wifi set`)",
+            .hint    = "[status|scan|set <ssid> <pass>|ap|clear]",
             .func    = &cmd_wifi,
         },
         {

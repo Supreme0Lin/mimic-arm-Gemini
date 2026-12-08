@@ -67,9 +67,10 @@ idf.py -p /dev/ttyUSB0 flash monitor
 
 ### 第二步：连接 Wi-Fi 获取 WebSocket 地址（两种方式任选）
 
-1. **方式 A（推荐：串口免重烧动态配网，让 ESP32 与电脑连入同一路由器局域网）**：
-   在 `so101> ` 串口终端直接输入：
+1. **方式 A（推荐：串口扫描 + 免重烧动态配网，让 ESP32 与电脑连入同一路由器局域网）**：
+   在 `so101> ` 串口终端先扫描当前环境可用的 2.4GHz Wi-Fi，再直接输入配网指令：
    ```text
+   wifi scan
    wifi set 你的WiFi名称 你的WiFi密码
    ```
    密码会自动持久化存入 ESP32-S3 的 NVS Flash，几秒后串口会打印：

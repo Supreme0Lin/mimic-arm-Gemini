@@ -64,6 +64,7 @@ typedef struct {
     bool                    sta_connected;
     bool                    ap_active;
     bool                    manual_ap_only;
+    volatile bool           scan_in_progress;
     uint8_t                 sta_retry_cnt;
     char                    ip_str[16];
 
@@ -766,12 +767,12 @@ static void wifi_event_handler(void *arg,
     (void)arg;
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        if (!s_web.manual_ap_only) {
+        if (!s_web.manual_ap_only && !s_web.scan_in_progress && s_web.sta_ssid[0] != '\0') {
             esp_wifi_connect();
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         s_web.sta_connected = false;
-        if (s_web.manual_ap_only) {
+        if (s_web.manual_ap_only || s_web.scan_in_progress || s_web.sta_ssid[0] == '\0') {
             return;
         }
         const uint8_t max_retry = s_web.cfg.sta_max_retry ? s_web.cfg.sta_max_retry : 6U;
@@ -948,4 +949,131 @@ esp_err_t arm_web_server_clear_saved_wifi(void)
         nvs_close(h);
     }
     return err;
+}
+
+/**
+ * @brief 将 ESP-IDF 认证枚举转换为可读短标签
+ */
+static const char *wifi_authmode_to_str(wifi_auth_mode_t authmode)
+{
+    switch (authmode) {
+        case WIFI_AUTH_OPEN:            return "OPEN (无密码)";
+        case WIFI_AUTH_WEP:             return "WEP";
+        case WIFI_AUTH_WPA_PSK:         return "WPA-PSK";
+        case WIFI_AUTH_WPA2_PSK:        return "WPA2-PSK";
+        case WIFI_AUTH_WPA_WPA2_PSK:    return "WPA/WPA2";
+        case WIFI_AUTH_WPA3_PSK:        return "WPA3-PSK";
+        case WIFI_AUTH_WPA2_WPA3_PSK:   return "WPA2/WPA3";
+        case WIFI_AUTH_WAPI_PSK:        return "WAPI-PSK";
+        default:                        return "ENCRYPTED";
+    }
+}
+
+esp_err_t arm_web_server_scan_ap_list(arm_wifi_scan_item_t *out_items,
+                                      size_t max_items,
+                                      size_t *out_count)
+{
+    if (out_count != NULL) {
+        *out_count = 0;
+    }
+    if (!s_web.initialized || out_items == NULL || max_items == 0 || out_count == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    wifi_mode_t orig_mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&orig_mode);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_web.scan_in_progress = true;
+
+    /*
+     * 若当前处于纯 SoftAP 模式 (`WIFI_MODE_AP`)，ESP-IDF 要求开启 STA 接口才能扫描周边信道：
+     * 动态切到 `WIFI_MODE_APSTA` 共存模式即可在不关闭当前热点、不踢掉已连接设备的前提下完成扫描！
+     */
+    if (orig_mode == WIFI_MODE_AP) {
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err != ESP_OK) {
+            s_web.scan_in_progress = false;
+            return err;
+        }
+        vTaskDelay(pdMS_TO_TICKS(60));
+    } else if (orig_mode == WIFI_MODE_STA && !s_web.sta_connected) {
+        /* 若 STA 正在后台重连循环中，先暂停当前连接请求以释放射频给扫描器 */
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+
+    wifi_scan_config_t scan_cfg;
+    memset(&scan_cfg, 0, sizeof(scan_cfg));
+    scan_cfg.show_hidden = false;
+    scan_cfg.scan_type   = WIFI_SCAN_TYPE_ACTIVE;
+
+    /* 阻塞式全信道主动扫描 (通常耗时约 1.2 ~ 1.8 秒) */
+    err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        if (orig_mode == WIFI_MODE_AP) {
+            esp_wifi_set_mode(WIFI_MODE_AP);
+        }
+        s_web.scan_in_progress = false;
+        if (orig_mode == WIFI_MODE_STA && !s_web.sta_connected && s_web.sta_ssid[0] != '\0') {
+            esp_wifi_connect();
+        }
+        return err;
+    }
+
+    uint16_t ap_num = 0;
+    esp_wifi_scan_get_ap_num(&ap_num);
+    if (ap_num > 32U) {
+        ap_num = 32U;
+    }
+
+    if (ap_num > 0) {
+        wifi_ap_record_t *records = (wifi_ap_record_t *)calloc(ap_num, sizeof(wifi_ap_record_t));
+        if (records != NULL) {
+            uint16_t fetch_cnt = ap_num;
+            if (esp_wifi_scan_get_ap_records(&fetch_cnt, records) == ESP_OK) {
+                /* ESP-IDF 默认按 RSSI 降序排列，过滤空 SSID 并同名去重保留最强信号 */
+                size_t valid_cnt = 0;
+                for (uint16_t i = 0; i < fetch_cnt && valid_cnt < max_items; ++i) {
+                    const char *rec_ssid = (const char *)records[i].ssid;
+                    if (rec_ssid[0] == '\0') {
+                        continue;
+                    }
+                    bool duplicate = false;
+                    for (size_t k = 0; k < valid_cnt; ++k) {
+                        if (strcmp(out_items[k].ssid, rec_ssid) == 0) {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (duplicate) {
+                        continue;
+                    }
+
+                    memset(&out_items[valid_cnt], 0, sizeof(arm_wifi_scan_item_t));
+                    strncpy(out_items[valid_cnt].ssid, rec_ssid, sizeof(out_items[valid_cnt].ssid) - 1U);
+                    out_items[valid_cnt].rssi    = records[i].rssi;
+                    out_items[valid_cnt].channel = records[i].primary;
+                    strncpy(out_items[valid_cnt].auth_str,
+                            wifi_authmode_to_str(records[i].authmode),
+                            sizeof(out_items[valid_cnt].auth_str) - 1U);
+                    valid_cnt++;
+                }
+                *out_count = valid_cnt;
+            }
+            free(records);
+        }
+    }
+
+    if (orig_mode == WIFI_MODE_AP) {
+        esp_wifi_set_mode(WIFI_MODE_AP);
+    }
+    s_web.scan_in_progress = false;
+
+    if (orig_mode == WIFI_MODE_STA && !s_web.sta_connected && !s_web.manual_ap_only && s_web.sta_ssid[0] != '\0') {
+        esp_wifi_connect();
+    }
+    return ESP_OK;
 }
