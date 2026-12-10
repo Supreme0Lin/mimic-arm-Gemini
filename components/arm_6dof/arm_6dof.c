@@ -630,19 +630,20 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
         return err;
     }
 
-    /* 优先级 3: 若 250ms 防堵转保护捕获到顶死限位或半途碰撞，主动微回退泄力并保持全臂支撑 */
+    /* 优先级 3: 若 250ms 防堵转保护捕获到顶死限位或半途碰撞，主动微回退泄力并锁存急停，防止后续流式指令覆盖 */
     if (stall_triggered) {
         for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
             if (relief_list[i].active) {
                 sts3215_set_torque_limit(arm->servo_drv, relief_list[i].servo_id, relief_list[i].hold_torque);
                 sts3215_write_pos_ex(arm->servo_drv, relief_list[i].servo_id, relief_list[i].relief_steps, 500U, 150U);
-                ESP_LOGW(TAG, "[防堵转保护触发] %s (ID=%u, 电流=%ldmA, 负载=%.1f%%) 疑似顶到限位或障碍物! 已自动微退泄力并原地悬停支撑",
+                ESP_LOGW(TAG, "[防堵转保护触发] %s (ID=%u, 电流=%ldmA, 负载=%.1f%%) 疑似顶到限位或障碍物! 已自动微退泄力并锁存急停",
                          local_cfg[i].name,
                          relief_list[i].servo_id,
                          (long)relief_list[i].curr_ma,
                          relief_list[i].load_pm / 10.0f);
             }
         }
+        arm_apply_freeze_from_current_state(arm, true);
         if (out_snap != NULL) {
             arm_6dof_get_cached_state(arm, out_snap);
         }
@@ -1085,7 +1086,6 @@ esp_err_t arm_6dof_move_joints_sync(arm_6dof_t *arm,
             arm->state.joints[i].target_angle_deg = clamped_deg[i];
             arm->state.joints[i].target_steps     = goal_steps[i];
             arm->state.joints[i].stall_relieved   = false;
-            arm->stall_since_ms[i]                = 0ULL;
         }
         arm->state.torque_enabled = true;
         arm_mutex_unlock(arm);
