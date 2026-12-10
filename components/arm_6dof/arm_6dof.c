@@ -900,6 +900,9 @@ static void arm_compute_trapezoid_profile(uint32_t delta_steps,
     } else if (acc_reg > (int32_t)STS3215_MAX_ACC_VAL) {
         acc_reg = (int32_t)STS3215_MAX_ACC_VAL;
     }
+    if (fallback_acc > 0U && acc_reg > (int32_t)fallback_acc) {
+        acc_reg = (int32_t)fallback_acc;
+    }
 
     *out_speed = (uint16_t)lroundf(v_req);
     *out_acc   = (uint8_t)acc_reg;
