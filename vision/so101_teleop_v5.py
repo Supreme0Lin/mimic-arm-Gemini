@@ -3,7 +3,8 @@ SO-101 实时视觉手势遥操作上位机 (Stage 4 v5 - 自包含完整版)
 
 集成特性：
 - 任务 4：解析 ESP32-S3 广播的 type=state 遥测（angles / estop / stall_count），
-  首帧 angles 到达前不发指令；由实际关节角正运动学（FK）初始化目标姿态，任意初始姿态启动零猛跳；
+  首帧 angles 到达前不发指令；由实际关节角正运动学（FK）初始化目标姿态（建议先回到 Home 位再接管，
+  工作空间内任意姿态启动零猛跳）；断线重连/网页移位后自动重同步；
   急停锁存时停止发送并在 HUD 醒目提示，解除后自动重同步并重置离合器。
 - 任务 5：保留 v4 全部核心算法（二阶临界阻尼 + 速度/加速度限幅、world landmarks 3D 捏合 +
   3 帧中值滤波 + 迟滞开关、抗倾斜 4 段掌骨深度、棘轮离合器、死区滞回、手掌俯仰控制 J4）。
@@ -198,7 +199,8 @@ ctrl_shared = {
     "cur_joints": list(HOME_JOINTS),
     "ws_connected": False,
     "state_synced": False,
-    "need_resync": False,
+    "ctrl_need_resync": False,
+    "vis_need_resync": False,
     "fw_angles": list(HOME_JOINTS),
     "fw_estop": False,
     "fw_stall_count": 0,
@@ -212,6 +214,13 @@ class Esp32WsClient:
         self.ws = None
         self.connected = False
         self.last_try = 0.0
+
+    def _on_disconnect(self):
+        self.connected = False
+        with ctrl_lock:
+            ctrl_shared["ws_connected"] = False
+            ctrl_shared["state_synced"] = False
+            ctrl_shared["tracking"] = False
 
     def ensure_connected(self):
         if not self.url or self.connected:
@@ -237,7 +246,7 @@ class Esp32WsClient:
             except websocket.WebSocketTimeoutException:
                 continue
             except Exception:
-                self.connected = False
+                self._on_disconnect()
                 break
 
             if not raw:
@@ -260,7 +269,8 @@ class Esp32WsClient:
                         ctrl_shared["fw_angles"] = [float(a) for a in angles]
                         if not prev_synced or (prev_estop and not estop):
                             ctrl_shared["state_synced"] = True
-                            ctrl_shared["need_resync"] = True
+                            ctrl_shared["ctrl_need_resync"] = True
+                            ctrl_shared["vis_need_resync"] = True
 
     def send_joints(self, angles, duration_ms=100):
         if not self.ensure_connected():
@@ -273,7 +283,7 @@ class Esp32WsClient:
             }))
         except Exception as e:
             print(f"[WS] 发送断开，稍后重连: {e}")
-            self.connected = False
+            self._on_disconnect()
             try:
                 self.ws.close()
             except Exception:
@@ -294,11 +304,12 @@ def control_loop(ws_url):
         with ctrl_lock:
             synced = True if dry_run else ctrl_shared["state_synced"]
             estop = ctrl_shared["fw_estop"]
-            if ctrl_shared["need_resync"]:
+            if ctrl_shared["ctrl_need_resync"]:
                 cur = list(ctrl_shared["fw_angles"])
                 vel = [0.0] * 6
                 ctrl_shared["cur_joints"] = list(cur)
                 ctrl_shared["target_joints"] = list(cur)
+                ctrl_shared["ctrl_need_resync"] = False
             tracking = ctrl_shared["tracking"]
             target = list(ctrl_shared["target_joints"])
 
@@ -397,9 +408,9 @@ def vision_loop(ws_url):
                 int((now - t0) * 1000),
             )
 
-            # 同步固件首帧角度或急停解除后的实际姿态，彻底消除启动猛跳
+            # 同步固件首帧角度或急停解除后的实际姿态
             with ctrl_lock:
-                if ctrl_shared["need_resync"]:
+                if ctrl_shared["vis_need_resync"]:
                     fw_ang = list(ctrl_shared["fw_angles"])
                     pose = fk_from_joints(fw_ang)
                     closed = fw_ang[5] < (GRIP_CLOSE_DEG + GRIP_OPEN_DEG) * 0.5
@@ -408,11 +419,13 @@ def vision_loop(ws_url):
                     history.clear()
                     for f in filters:
                         f.reset()
-                    ctrl_shared["need_resync"] = False
+                    ctrl_shared["vis_need_resync"] = False
                 synced = True if dry_run else ctrl_shared["state_synced"]
                 estop = ctrl_shared["fw_estop"]
                 stall_cnt = ctrl_shared["fw_stall_count"]
                 ws_ok = ctrl_shared["ws_connected"]
+                live_fw_ang = list(ctrl_shared["fw_angles"])
+                live_cur_ang = list(ctrl_shared["cur_joints"])
 
             feats, inside = None, False
             if res.hand_landmarks and res.hand_world_landmarks:
@@ -433,6 +446,12 @@ def vision_loop(ws_url):
                 state = clutch.update(feats is not None, inside, now)
                 if state == "TRACKING" and feats is not None:
                     if prev != "TRACKING":
+                        # 若空闲期间机械臂被网页端/外力移动超过 5°，接管前先与实际角度重同步
+                        if not dry_run and max(abs(a - b) for a, b in zip(live_fw_ang, live_cur_ang)) > 5.0:
+                            pose = fk_from_joints(live_fw_ang)
+                            closed = live_fw_ang[5] < (GRIP_CLOSE_DEG + GRIP_OPEN_DEG) * 0.5
+                            with ctrl_lock:
+                                ctrl_shared["ctrl_need_resync"] = True
                         anchor, start_pose = feats, list(pose)
                         history.clear()
                         for f in filters:
