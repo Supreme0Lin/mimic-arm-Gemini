@@ -339,7 +339,11 @@ esp_err_t arm_6dof_init(arm_6dof_t *arm,
                                          arm->joints_cfg[i].servo_id,
                                          arm->joints_cfg[i].max_torque_permille);
                 /* 卸力状态下配置位置环 PID (参考 LeRobot SO-101: Kp=16, Kd=32, Ki=0，先读后写防损耗 EPROM) */
-                sts3215_set_pos_pid(arm->servo_drv, arm->joints_cfg[i].servo_id, 16U, 32U, 0U);
+                esp_err_t pid_err = sts3215_set_pos_pid(arm->servo_drv, arm->joints_cfg[i].servo_id, 16U, 32U, 0U);
+                if (pid_err != ESP_OK) {
+                    ESP_LOGW(TAG, "舵机 ID=%u 位置环 PID 配置失败: %s",
+                             arm->joints_cfg[i].servo_id, esp_err_to_name(pid_err));
+                }
             }
         }
         arm_mutex_unlock(arm);
@@ -630,20 +634,20 @@ esp_err_t arm_6dof_refresh_telemetry(arm_6dof_t *arm, arm_state_snapshot_t *out_
         return err;
     }
 
-    /* 优先级 3: 若 250ms 防堵转保护捕获到顶死限位或半途碰撞，主动微回退泄力并锁存急停，防止后续流式指令覆盖 */
+    /* 优先级 3: 若 250ms 防堵转保护捕获到顶死限位或半途碰撞，先锁存急停稳住其余关节，再对堵转轴执行微回退泄力 */
     if (stall_triggered) {
+        arm_apply_freeze_from_current_state(arm, true);
         for (size_t i = 0; i < ARM_JOINT_COUNT; ++i) {
             if (relief_list[i].active) {
                 sts3215_set_torque_limit(arm->servo_drv, relief_list[i].servo_id, relief_list[i].hold_torque);
                 sts3215_write_pos_ex(arm->servo_drv, relief_list[i].servo_id, relief_list[i].relief_steps, 500U, 150U);
-                ESP_LOGW(TAG, "[防堵转保护触发] %s (ID=%u, 电流=%ldmA, 负载=%.1f%%) 疑似顶到限位或障碍物! 已自动微退泄力并锁存急停",
+                ESP_LOGW(TAG, "[防堵转保护触发] %s (ID=%u, 电流=%ldmA, 负载=%.1f%%) 疑似顶到限位或障碍物! 已锁存急停并自动微退泄力",
                          local_cfg[i].name,
                          relief_list[i].servo_id,
                          (long)relief_list[i].curr_ma,
                          relief_list[i].load_pm / 10.0f);
             }
         }
-        arm_apply_freeze_from_current_state(arm, true);
         if (out_snap != NULL) {
             arm_6dof_get_cached_state(arm, out_snap);
         }
