@@ -338,6 +338,8 @@ esp_err_t arm_6dof_init(arm_6dof_t *arm,
                 sts3215_set_torque_limit(arm->servo_drv,
                                          arm->joints_cfg[i].servo_id,
                                          arm->joints_cfg[i].max_torque_permille);
+                /* 卸力状态下配置位置环 PID (参考 LeRobot SO-101: Kp=16, Kd=32, Ki=0，先读后写防损耗 EPROM) */
+                sts3215_set_pos_pid(arm->servo_drv, arm->joints_cfg[i].servo_id, 16U, 32U, 0U);
             }
         }
         arm_mutex_unlock(arm);

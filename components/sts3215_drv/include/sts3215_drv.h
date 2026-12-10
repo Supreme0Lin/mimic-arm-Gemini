@@ -311,6 +311,11 @@ esp_err_t sts3215_calibrate_midpoint(sts3215_drv_t *drv, uint8_t id);
 esp_err_t sts3215_set_eeprom_lock(sts3215_drv_t *drv, uint8_t id, bool lock);
 
 /**
+ * @brief 配置舵机位置环 PID 参数 (EPROM 区，先读后写，值不同才解锁写入并立即重新加锁)
+ */
+esp_err_t sts3215_set_pos_pid(sts3215_drv_t *drv, uint8_t id, uint8_t kp, uint8_t kd, uint8_t ki);
+
+/**
  * @brief 安全修改舵机总线 ID 并永久保存到 EPROM
  *
  * 流程：检查新 ID 未被占用 -> 卸力 -> 解锁 EPROM -> 写新 ID -> 延时等待内部 Flash 写入 -> 用新 ID 重新加锁并 Ping 校验。

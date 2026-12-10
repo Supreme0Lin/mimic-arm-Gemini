@@ -488,6 +488,62 @@ esp_err_t sts3215_set_eeprom_lock(sts3215_drv_t *drv, uint8_t id, bool lock)
     return sts_proto_write_u8(drv->proto, id, STS_REG_EEPROM_LOCK, lock ? 1U : 0U, NULL);
 }
 
+esp_err_t sts3215_set_pos_pid(sts3215_drv_t *drv, uint8_t id, uint8_t kp, uint8_t kd, uint8_t ki)
+{
+    if (drv == NULL || drv->proto == NULL || id > STS_MAX_UNICAST_ID) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t cur_kp = 0U, cur_kd = 0U, cur_ki = 0U;
+    esp_err_t err = sts_proto_read_u8(drv->proto, id, STS_REG_POS_KP, &cur_kp, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = sts_proto_read_u8(drv->proto, id, STS_REG_POS_KD, &cur_kd, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = sts_proto_read_u8(drv->proto, id, STS_REG_POS_KI, &cur_ki, NULL);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (cur_kp == kp && cur_kd == kd && cur_ki == ki) {
+        return ESP_OK;
+    }
+
+    err = sts3215_set_eeprom_lock(drv, id, false);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (cur_kp != kp) {
+        err = sts_proto_write_u8(drv->proto, id, STS_REG_POS_KP, kp, NULL);
+        if (err == ESP_OK) {
+            sts_hal_delay_ms(STS_EEPROM_WRITE_SETTLE_MS);
+        }
+    }
+    if (err == ESP_OK && cur_kd != kd) {
+        err = sts_proto_write_u8(drv->proto, id, STS_REG_POS_KD, kd, NULL);
+        if (err == ESP_OK) {
+            sts_hal_delay_ms(STS_EEPROM_WRITE_SETTLE_MS);
+        }
+    }
+    if (err == ESP_OK && cur_ki != ki) {
+        err = sts_proto_write_u8(drv->proto, id, STS_REG_POS_KI, ki, NULL);
+        if (err == ESP_OK) {
+            sts_hal_delay_ms(STS_EEPROM_WRITE_SETTLE_MS);
+        }
+    }
+
+    sts3215_set_eeprom_lock(drv, id, true);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "舵机 ID=%u 位置环 PID 已更新: Kp=%u->%u, Kd=%u->%u, Ki=%u->%u",
+                 id, cur_kp, kp, cur_kd, kd, cur_ki, ki);
+    }
+    return err;
+}
+
 esp_err_t sts3215_change_servo_id(sts3215_drv_t *drv, uint8_t old_id, uint8_t new_id)
 {
     if (drv == NULL || drv->proto == NULL ||
