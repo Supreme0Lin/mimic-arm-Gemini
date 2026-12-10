@@ -232,6 +232,7 @@ class Esp32WsClient:
         try:
             self.ws = websocket.create_connection(self.url, timeout=2.0)
             self.connected = True
+            self.ws.send('{"cmd":"get_state"}')
             print(f"[WS] 已连接 ESP32-S3: {self.url}")
             threading.Thread(target=self._recv_loop, args=(self.ws,), daemon=True).start()
             return True
