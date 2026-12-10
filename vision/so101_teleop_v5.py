@@ -41,11 +41,11 @@ JOINT_LIMITS = [
 ]
 HOME_JOINTS = [0.0, 65.0, -75.0, -15.0, 0.0, 60.0]
 
-# ---- 夹爪标定参数 (按实物微调) ----
-GRIP_OPEN_DEG = 70.0    # 张开角度，比瓶子略宽即可
-GRIP_CLOSE_DEG = 20.0   # 夹持角度，刚好夹住瓶子，避免堵转
-PINCH_CLOSE = 0.40      # 低于此值 -> 闭合
-PINCH_OPEN = 0.70       # 高于此值 -> 张开；两者之间保持原状态
+# ---- 夹爪标定参数 (握拳闭合 / 张手张开) ----
+GRIP_OPEN_DEG = 90.0    # 张开角度
+GRIP_CLOSE_DEG = -2.5   # 闭合角度 (实测完全捏合为 -2.6°；抓硬物可微调至 0~5°)
+PINCH_CLOSE = 1.15      # 握拳读数低于此值 -> 闭合
+PINCH_OPEN = 1.45       # 张手读数高于此值 -> 张开；两者之间保持原状态
 
 # ---- 手感与增益标定参数 ----
 SAFE_BOX = (0.20, 0.15, 0.80, 0.85)
@@ -359,7 +359,7 @@ def extract_features(lms, world, w, h):
     def dist3d(a, b):
         return math.dist((world[a].x, world[a].y, world[a].z), (world[b].x, world[b].y, world[b].z))
 
-    pinch = dist3d(4, 8) / max(dist3d(0, 9), 1e-4)
+    pinch = sum(dist3d(0, tip) for tip in (8, 12, 16, 20)) / (4.0 * max(dist3d(0, 9), 1e-4))
     pitch = math.degrees(math.atan2(world[0].z - world[9].z, world[0].y - world[9].y))
     return cx, cy, cz, roll, pinch, pitch
 
@@ -380,7 +380,7 @@ def vision_loop(ws_url):
     pose = fk_from_joints(HOME_JOINTS)
     anchor, start_pose = None, None
     closed = False
-    history = collections.deque(maxlen=3)
+    freeze_until = 0.0
 
     options = mp.tasks.vision.HandLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=MODEL_PATH),
@@ -417,7 +417,7 @@ def vision_loop(ws_url):
                     closed = fw_ang[5] < (GRIP_CLOSE_DEG + GRIP_OPEN_DEG) * 0.5
                     clutch.reset()
                     anchor, start_pose = None, None
-                    history.clear()
+                    freeze_until = 0.0
                     for f in filters:
                         f.reset()
                     ctrl_shared["vis_need_resync"] = False
@@ -454,35 +454,43 @@ def vision_loop(ws_url):
                             with ctrl_lock:
                                 ctrl_shared["ctrl_need_resync"] = True
                         anchor, start_pose = feats, list(pose)
-                        history.clear()
+                        freeze_until = 0.0
                         for f in filters:
                             f.reset()
-                    deltas = [
-                        feats[0] - anchor[0],
-                        feats[1] - anchor[1],
-                        feats[2] - anchor[2],
-                        angle_diff_deg(feats[3], anchor[3]),
-                        angle_diff_deg(feats[5], anchor[5]),
-                    ]
-                    dx, dy, dz, roll, pitch = [f(v, now) for f, v in zip(filters, deltas)]
-                    raw = [
-                        start_pose[0] + dx * 120.0,
-                        start_pose[1] - dz * DEPTH_GAIN,
-                        start_pose[2] - dy * 160.0,
-                        start_pose[3] + roll,
-                        start_pose[4] + pitch * PITCH_GAIN,
-                    ]
-                    for i in range(5):
-                        held = clamp(pose[i], raw[i] - DEADBAND[i], raw[i] + DEADBAND[i])
-                        pose[i] = clamp(held, *POSE_LIMITS[i])
 
-                    history.append(feats[4])
-                    if len(history) == 3:
-                        mid = sorted(history)[1]
-                        if mid < PINCH_CLOSE:
-                            closed = True
-                        elif mid > PINCH_OPEN:
-                            closed = False
+                    # 1. 先即时判断握拳/张手状态，状态切换时冻结位姿 0.5 秒防止握拳瞬间机械臂后缩
+                    fist_val = feats[4]
+                    if fist_val < PINCH_CLOSE and not closed:
+                        closed = True
+                        freeze_until = now + 0.5
+                    elif fist_val > PINCH_OPEN and closed:
+                        closed = False
+                        freeze_until = now + 0.5
+
+                    # 2. 非抓握冻结期才更新机械臂位置，冻结结束时重新锚定手位避免跳变
+                    if now >= freeze_until:
+                        deltas = [
+                            feats[0] - anchor[0],
+                            feats[1] - anchor[1],
+                            feats[2] - anchor[2],
+                            angle_diff_deg(feats[3], anchor[3]),
+                            angle_diff_deg(feats[5], anchor[5]),
+                        ]
+                        dx, dy, dz, roll, pitch = [f(v, now) for f, v in zip(filters, deltas)]
+                        raw = [
+                            start_pose[0] + dx * 120.0,
+                            start_pose[1] - dz * DEPTH_GAIN,
+                            start_pose[2] - dy * 160.0,
+                            start_pose[3] + roll,
+                            start_pose[4] + pitch * PITCH_GAIN,
+                        ]
+                        for i in range(5):
+                            held = clamp(pose[i], raw[i] - DEADBAND[i], raw[i] + DEADBAND[i])
+                            pose[i] = clamp(held, *POSE_LIMITS[i])
+                    else:
+                        anchor, start_pose = feats, list(pose)
+                        for f in filters:
+                            f.reset()
 
                     target = solve_ik(pose, GRIP_CLOSE_DEG if closed else GRIP_OPEN_DEG)
                     with ctrl_lock:
