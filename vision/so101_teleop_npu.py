@@ -43,8 +43,8 @@ JOINT_LIMITS = [
 HOME_JOINTS = [0.0, 65.0, -75.0, -15.0, 0.0, 60.0]
 
 # ---- 夹爪与手感标定参数 ----
-GRIP_OPEN_DEG = 70.0
-GRIP_CLOSE_DEG = 20.0
+GRIP_OPEN_DEG = 84.0    # 最大开合度的 70% (-2.6 + 123.6 * 0.70 ≈ 84.0°)
+GRIP_CLOSE_DEG = -2.6   # 最小闭合角度 (与真机网页最小张角一致，安全限位 [-3.0, 121.0])
 PINCH_CLOSE = 0.40
 PINCH_OPEN = 0.70
 
